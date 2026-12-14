@@ -53,6 +53,13 @@ describe.skipIf(!executablePath)('public Facebook group publishing', () => {
     }
     if (group === 'redirect') { res.writeHead(302, { Location: '/groups/public/' }); res.end(); return; }
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    if (group === 'identity_required') {
+      res.end(`<!doctype html><main><p>Nhóm công khai</p>
+        <button onclick="document.querySelector('dialog').showModal()">Bạn viết gì đi...</button>
+        <dialog><h2>Mở Facebook trên thiết bị di động để xác nhận danh tính của bạn</h2>
+        <p>Một số hành động đã bị hạn chế do có hoạt động bất thường.</p><button>OK</button></dialog></main>`);
+      return;
+    }
     res.end(`<!doctype html><main><h1>Group ${group}</h1><p>${group === 'private' ? 'Nhóm riêng tư' : 'Nhóm công khai'}</p>
       <button onclick="document.querySelector('dialog').showModal()">Bạn viết gì đi...</button>
       <dialog aria-label="Tạo bài viết"><div role="textbox" contenteditable="true" style="min-height:30px"></div>
@@ -108,6 +115,15 @@ describe.skipIf(!executablePath)('public Facebook group publishing', () => {
     expect(results[groupUrl('pending')].status).toBe('PENDING_APPROVAL');
     expect(results[groupUrl('private')].status).toBe('FAILED');
     expect(results[groupUrl('redirect')].status).toBe('FAILED');
+  });
+
+  it('reports a Facebook identity prompt before submitting anything', async () => {
+    await api.start({ targetId, requestId: 'd'.repeat(32), text: 'Không gửi khi Facebook yêu cầu xác minh',
+      groupUrls: [groupUrl('identity_required')] }, actor);
+    const [run] = (await api.list()).runs;
+    await handleGroupPost(harness.browser, run.id, nodeId, 0);
+    expect((await api.list()).runs[0]).toMatchObject({ status: 'FAILED', message: expect.stringContaining('xác nhận danh tính trên điện thoại') });
+    expect(sent).toHaveLength(0);
   });
 
   it('defers under the account lease and never resubmits an unverified send', async () => {

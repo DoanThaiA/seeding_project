@@ -3,12 +3,16 @@ import { ConnectorError } from '@seedingsys/connectors-core';
 import type { GroupPostReceipt } from '@seedingsys/contracts';
 import { facebookGroupUrl } from '@seedingsys/domain';
 import { typeComposerText } from './composer';
-import { sel } from './selectors';
 
 const publicGroup = /^(?:Nhóm công khai|Public group)(?:\s*[·•].*)?$/i;
 const privateGroup = /^(?:Nhóm riêng tư|Private group)(?:\s*[·•].*)?$/i;
 const openComposer = /^(?:Viết gì đó|Bạn viết gì đi|Viết bài|Write something)(?:\s*[.!…]*)$|bạn đang nghĩ gì/i;
 const needsApproval = /(?:bài viết (?:của bạn )?(?:đang chờ|đã được gửi để) (?:phê )?duyệt|(?:your )?post (?:is pending approval|was submitted for approval|submitted for approval))/i;
+const composerTitle = /^(?:Tạo bài (?:viết|đăng)(?: mới| công khai)?|Create (?:a )?(?:new )?post)$/i;
+const submitLabel = /^(?:Đăng(?: bài(?: viết)?)?|Post|Gửi để phê duyệt|Submit for approval)$/i;
+const acknowledgeLabel = /^(?:OK|Đồng ý|Đã hiểu|Got it)$/i;
+const mobileIdentityNotice = /(?:thiết bị di động.{0,50}xác (?:nhận|minh) danh tính|xác (?:nhận|minh) danh tính.{0,50}(?:thiết bị di động|điện thoại)|(?:mobile device|phone).{0,50}confirm your identity|confirm your identity.{0,50}(?:mobile device|phone))/i;
+const editorSelector = '[contenteditable="true"],[contenteditable="plaintext-only"],textarea:not([readonly]),input[type="text"]:not([readonly])';
 const normalizeText = (text: string) => text.normalize('NFC').replace(/\r\n?/g, '\n').replace(/\u00a0/g, ' ').trim();
 
 export async function postToGroup(page: Page, baseUrl: string, group: URL, text: string, identity: string,
@@ -53,16 +57,34 @@ export async function postToGroup(page: Page, baseUrl: string, group: URL, text:
   await open.click().catch(() => {
     throw new ConnectorError('UI_UNEXPECTED', 'Hồ sơ này chưa mở được ô đăng bài trong group.');
   });
-  const dialog = page.getByRole('dialog', { name: /^(?:Tạo bài viết|Create post)$/i })
-    .or(page.getByRole('dialog').filter({ has: page.getByRole('heading', { name: /^(?:Tạo bài viết|Create post)$/i }) }))
-    .filter({ visible: true });
-  const textbox = sel.textbox(dialog);
+  const dialogs = page.getByRole('dialog').filter({ visible: true });
+  const namedComposer = page.getByRole('dialog', { name: composerTitle })
+    .or(dialogs.filter({ has: page.getByRole('heading', { name: composerTitle }) }));
+  const visibleEditor = page.locator(editorSelector).filter({ visible: true });
+  const dialog = namedComposer.filter({ visible: true, has: visibleEditor });
+  const notice = dialogs.filter({ has: page.getByRole('button', { name: acknowledgeLabel }), hasNot: visibleEditor });
+  await dialog.or(notice).first().waitFor({ state: 'visible' }).catch(() => {
+    throw new ConnectorError('UI_UNEXPECTED', 'Facebook chưa mở ô soạn bài. Hãy mở group bằng cùng tài khoản và kiểm tra quyền đăng.');
+  });
+  if (await notice.count()) {
+    const message = (await notice.first().innerText({ timeout: 3000 })).split(/\r?\n/)
+      .map(line => line.trim()).filter(line => line && !acknowledgeLabel.test(line)).join(' ').slice(0, 240);
+    if (mobileIdentityNotice.test(message)) {
+      throw new ConnectorError('CHECKPOINT', 'Facebook yêu cầu xác nhận danh tính trên điện thoại. Mở ứng dụng Facebook của tài khoản đăng để hoàn tất xác nhận, rồi thử lại.');
+    }
+    throw new ConnectorError('UI_UNEXPECTED', message ? `Facebook: ${message}` : 'Facebook yêu cầu kiểm tra quyền đăng trong group.');
+  }
+  if (await dialog.count() !== 1) throw new ConnectorError('UI_UNEXPECTED', 'Facebook chưa hiển thị một ô soạn bài duy nhất trong group.');
+  const textbox = dialog.locator(editorSelector).filter({ visible: true });
+  if (await textbox.count() !== 1) throw new ConnectorError('UI_UNEXPECTED', 'Facebook hiển thị nhiều ô nhập. Hãy kiểm tra ô soạn bài trong group.');
   const readDraft = () => textbox.evaluate(el => el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ? el.value : (el as HTMLElement).innerText);
   if (normalizeText(await readDraft())) throw new ConnectorError('PREVIEW_MISMATCH', 'Ô soạn bài đang chứa một bản nháp khác.');
   if (await textbox.evaluate(el => el.matches('textarea,input'))) await textbox.fill(text);
   else await typeComposerText(page, textbox, text.replace(/\r\n?/g, '\n'));
-  const post = dialog.getByRole('button', { name: /^(?:Đăng|Post|Gửi để phê duyệt|Submit for approval)$/i });
-  await post.click({ trial: true });
+  const post = dialog.getByRole('button', { name: submitLabel, exact: true }).filter({ visible: true });
+  await post.click({ trial: true }).catch(() => {
+    throw new ConnectorError('UI_UNEXPECTED', 'Facebook chưa bật nút đăng. Hãy kiểm tra quyền đăng và các yêu cầu của group.');
+  });
   await checkSession();
   if (!inGroup() || normalizeText(await readDraft()) !== normalizeText(text)) {
     throw new ConnectorError('PREVIEW_MISMATCH', 'Group hoặc nội dung trong ô soạn bài đã thay đổi.');
