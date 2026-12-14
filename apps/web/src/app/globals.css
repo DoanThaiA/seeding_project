@@ -79,6 +79,8 @@ h2 { font-size: 15px; margin: 0 0 10px; }
 .count.warn { background: var(--warn); }
 .who { margin-top: auto; padding: 10px 4px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12px; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 6px; }
 .main { padding: 22px 28px 60px; min-width: 0; max-width: 1280px; }
+.customer-tool > .main { margin-inline: auto; }
+.customer-tool-header { display: flex; justify-content: space-between; align-items: center; padding: 12px clamp(14px, 3vw, 28px); background: var(--panel); border-bottom: 1px solid var(--line); }
 .head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; }
 .main > .head:not(:has(.sub)) { margin-bottom: 14px; }
 .head .meta { color: var(--muted); font-size: 12px; text-align: right; }

@@ -19,6 +19,7 @@ export interface ProfilePost {
   sharedReel?: 'attached' | 'shorts';
   comments?: boolean;
   structuredComments?: boolean;
+  structuredCommentTotal?: number;
   commentPagination?: 'complete' | 'blocked';
   archivedCommentThread?: boolean;
   commentDelayMs?: number;
@@ -260,8 +261,16 @@ export class MockProfile {
                 insert(control, pages[rootPage++],()=>{
                   if(rootPage===pages.length){
                     control.hidden=true;document.querySelector('main').dataset.commentCount='${archived ? 4 : 7}';
-                    document.getElementById('end').hidden=false;document.getElementById('end').textContent='Không còn bình luận';
+                    ${archived ? "document.getElementById('end').hidden=false;" : `
+                    control.insertAdjacentHTML('beforebegin',
+                      '<button onclick="showHidden(this)">Xem bình luận đã ẩn</button>');`}
                   }
+                });
+              }
+              function showHidden(control){
+                insert(control,${JSON.stringify(card('208'))},()=>{
+                  control.hidden=true;document.querySelector('main').dataset.commentCount='8';
+                  document.getElementById('end').hidden=false;
                 });
               }
               let replyPage=0;
@@ -298,13 +307,16 @@ export class MockProfile {
         if (p?.comments) {
           if (p.structuredComments) {
             const oldPath = '/profile/posts/pfbidROTATED';
-            const parent = { __typename: 'Comment', id: 'parent', legacy_fbid: '101', body: { text: 'Bình luận chính' }, author: { name: 'Khách A' } };
+            const parent = { __typename: 'Comment', id: 'parent', legacy_fbid: '101', body: { text: 'Bình luận chính' },
+              author: { name: 'Khách A' }, ...(p.structuredCommentTotal === 2 && { feedback: { replies_connection: {
+                edges: [{ node: { __typename: 'Comment', id: 'reply', legacy_fbid: '102', body: { text: 'Phản hồi từ dữ liệu bài' } } }],
+              } } }) };
             const encoded = (id: string) => encodeURIComponent(Buffer.from('comment:123_' + id).toString('base64'));
-            const thread = { comments: { count: 1, edges: [{ node: parent }] } };
-            const expected = p.lazyCommentPage ? undefined : p.nestedReply ? 3 : 2;
+            const thread = { comments: { count: 1, total_count: p.structuredCommentTotal, edges: [{ node: parent }] } };
+            const expected = p.lazyCommentPage || p.structuredCommentTotal !== undefined ? undefined : p.nestedReply ? 3 : 2;
             const story = { feedback_context: { feedback_target_with_context: { total_comment_count: expected,
               comment_list_renderer: { feedback: { comment_rendering_instance_for_feed_location: thread } } } } };
-            const node = { id: p.id, permalink_url: this.baseUrl + oldPath, comet_sections: {
+            const node = { id: p.structuredCommentTotal === 3 ? '123' : p.id, permalink_url: this.baseUrl + oldPath, comet_sections: {
               content: { story: { actors: [{ name: this.owner }] } }, feedback: { story: { story_ufi_container: { story } } },
             } };
             const data = { recommendation: { __typename: 'Comment', legacy_fbid: '999', body: { text: 'Khác bài' } }, __bbox: { result: { data: { node_v2: node } } } };
@@ -313,7 +325,7 @@ export class MockProfile {
               ${p.lazyCommentPage ? '<section id="thread-scroll" style="height:450px;overflow-y:auto">' : ''}
               <article aria-label="Bình luận dưới bài"><a href="/profile?comment_id=${encoded('101')}">Khách A</a>
                 <a href="${oldPath}?comment_id=101">1 giờ</a><div data-comment-text>Bình luận chính</div>
-                <button onclick="document.getElementById('reply').hidden=false;this.hidden=true">Xem 1 câu trả lời</button>
+                ${p.structuredCommentTotal === 2 ? '' : `<button onclick="document.getElementById('reply').hidden=false;this.hidden=true">Xem 1 câu trả lời</button>`}
                 <article hidden id="reply" aria-label="Phản hồi bình luận">
                   <a href="/profile?comment_id=${encoded('102')}">Khách B</a>
                   <a href="/profile/posts/pfbidROTATEDAGAIN?comment_id=101&amp;reply_comment_id=102">30 phút</a>

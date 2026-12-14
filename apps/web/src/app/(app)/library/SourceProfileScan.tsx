@@ -17,6 +17,7 @@ const statusLabel = {
 export interface SourceProfileScanState {
   status: keyof typeof statusLabel;
   active: boolean;
+  canContinue: boolean;
   createdAt: string;
   snapshot: ProfileDetailsSnapshot | null;
   artwork: { avatar?: string; cover?: string };

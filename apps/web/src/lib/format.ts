@@ -11,6 +11,11 @@ export function fmtTime(v: string | Date | null | undefined, withDate = true): s
   }).format(new Date(v));
 }
 
+export function fmtCommentTime(value: string, exact = true) {
+  return new Intl.DateTimeFormat('vi-VN', { timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', ...(exact && { second: '2-digit' }), hour12: false }).format(new Date(value));
+}
+
 export function ago(v: string | Date | null | undefined, now = Date.now()): string {
   if (!v) return '—';
   const s = Math.max(0, Math.round((now - new Date(v).getTime()) / 1000));

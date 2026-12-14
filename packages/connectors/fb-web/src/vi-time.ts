@@ -23,18 +23,20 @@ export function parseViTime(text: string, now: Date): ApproxTime | null {
   const t = text.normalize('NFC').trim().toLowerCase().replace(/\s+/g, ' ')
     .replace(/^(?:chủ nhật|thứ [\p{L}\d]+),\s*/u, '');
   if (!t) return null;
-  if (t === 'vừa xong' || t === 'bây giờ') return { at: now, tolMs: MIN };
+  if (t === 'vừa xong' || t === 'bây giờ' || t === 'just now') return { at: now, tolMs: MIN };
 
   // `\b` is ASCII-only in JS and misses the boundary after "giờ": use a Unicode-aware lookahead.
   const unit = (u: string) => new RegExp(`^(\\d+)\\s*(?:${u})(?![\\p{L}\\p{N}])`, 'u');
-  let m = t.match(unit('giây|s'));
+  let m = t.match(unit('giây|seconds?|s'));
   if (m) return { at: new Date(now.getTime() - Number(m[1]) * 1000), tolMs: MIN };
-  m = t.match(unit('phút|p'));
+  m = t.match(unit('phút|minutes?|mins?|p|m'));
   if (m) return { at: new Date(now.getTime() - Number(m[1]) * MIN), tolMs: MIN };
-  m = t.match(unit('giờ|h'));
+  m = t.match(unit('giờ|hours?|h'));
   if (m) return { at: new Date(now.getTime() - Number(m[1]) * HOUR), tolMs: HOUR };
-  m = t.match(unit('ngày|d'));
+  m = t.match(unit('ngày|days?|d'));
   if (m) return { at: new Date(now.getTime() - Number(m[1]) * DAY), tolMs: DAY };
+  m = t.match(unit('tuần|weeks?|w'));
+  if (m) return { at: new Date(now.getTime() - Number(m[1]) * 7 * DAY), tolMs: 7 * DAY };
 
   const vnNow = new Date(now.getTime() + VN_OFFSET_MS);
   const y = vnNow.getUTCFullYear();
@@ -57,5 +59,9 @@ export function parseViTime(text: string, now: Date): ApproxTime | null {
     if (!m[3] && at.getTime() > now.getTime() + DAY) at = vnWallClock(y - 1, Number(m[2]), Number(m[1]), 12, 0);
     return { at, tolMs: DAY / 2 + MIN };
   }
+  m = t.match(unit('tháng|thg|months?|mo'));
+  if (m) return { at: new Date(now.getTime() - Number(m[1]) * 30 * DAY), tolMs: 30 * DAY };
+  m = t.match(unit('năm|years?|yr|y'));
+  if (m) return { at: new Date(now.getTime() - Number(m[1]) * 365 * DAY), tolMs: 365 * DAY };
   return null;
 }

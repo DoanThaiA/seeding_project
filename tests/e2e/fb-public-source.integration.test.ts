@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { FbPublicReadConnector } from '@seedingsys/connectors-fb-web';
-import { SOURCE_POLL_BUSY_RETRIES } from '@seedingsys/contracts';
+import { Fb1Archive, SOURCE_POLL_BUSY_RETRIES } from '@seedingsys/contracts';
 import { accountResource, acquireLease, dispatchBacklogItem, editBacklogCaption, freezeSnapshot, ingestPost, releaseLease } from '@seedingsys/db';
 import { handleSourcePoll } from '../../apps/worker-browser/src/handlers/source-poll';
 import { handleCommentScan } from '../../apps/worker-browser/src/handlers/comment-scan';
@@ -55,10 +55,25 @@ describe.skipIf(!browser)('guest Facebook source → B1', () => {
     );
     expect(result.comments.map(c => [c.externalId, c.parentExternalId ?? null]).sort()).toEqual([
       ['201', null], ['202', null], ['203', null], ['204', '201'], ['205', '201'], ['206', '204'], ['207', null],
+      ...(archived ? [] : [['208', null]]),
     ]);
-    expect(result).toMatchObject({ expectedCount: 7, complete: mode !== 'blocked' });
+    expect(result).toMatchObject({ expectedCount: archived ? 7 : 8, complete: mode !== 'blocked' });
     if (mode === 'blocked') expect(result.detail).toContain('còn nút tải thêm');
   }, 65_000);
+
+  it.each([2, 3])('checks coverage using a total of %s from the exact post’s comment connection', async total => {
+    const id = 'pfbidSTRUCTURED';
+    mock.posts = [{ id, text: 'Bài chỉ có tổng trong dữ liệu bình luận', comments: true, structuredComments: true, structuredCommentTotal: total }];
+    const result = await h.browser.registry.reader('fb-public').readComments!(
+      { id: h.ids.sources.A1, code: 'A1', externalRef: 'https://www.facebook.com/profile.php?id=' + mock.userId },
+      { externalId: id, permalink: 'https://www.facebook.com/' + mock.userId + '/posts/' + id, knownCommentIds: ['101'] },
+      async () => {},
+    );
+    expect(result).toMatchObject({ expectedCount: total, complete: total === 2 });
+    expect(result.comments).toMatchObject([{ externalId: '101' }, { externalId: '102', parentExternalId: '101' }]);
+    if (total === 2) expect(result.comments[1].text).toBe('Phản hồi từ dữ liệu bài');
+    if (total === 3) expect(result.detail).toContain('Facebook báo 3 bình luận. Phiên đọc lấy được 2');
+  }, 40_000);
 
   it('follows the archived video’s comment panel outside the player and skips the suggested video', async () => {
     mock.posts = [{ id: 'pfbidVIDEO', playbackVideoId: '6600', text: 'Video cũ', comments: true, archivedCommentThread: true }];
@@ -127,7 +142,7 @@ describe.skipIf(!browser)('guest Facebook source → B1', () => {
       { id: 'pfbidREEL', text: 'Reel của A1', playbackVideoId: '6600', video: true, comments: true },
       { id: 'pfbidOTHER', text: 'Bài người khác đăng trên tường', author: 'Người khác' },
     ];
-    const controller = new SourceProfileScanController(h.db, h.clock);
+    const controller = new SourceProfileScanController(h.db, h.clock, h.media.store);
     const actor = { actor: 'fixture', role: 'admin' as const };
     expect(await controller.get(sourceId)).toEqual({ scan: null });
     const [first, duplicate] = await Promise.all([controller.start(sourceId, actor), controller.start(sourceId, actor)]);
@@ -160,6 +175,22 @@ describe.skipIf(!browser)('guest Facebook source → B1', () => {
     expect(comments.map(c => [c.externalId, c.parentExternalId])).toEqual(
       [['101', null], ['102', '101'], ['103', '102'], ['104', null], ['105', null], ['106', '105']]);
     expect(comments.every(c => c.archiveOnly)).toBe(true);
+    const selected = await h.db.sourcePost.findMany({ where: { sourceId, externalId: { in: ['pfbidTHREAD', 'pfbidVIDEO'] } } });
+    const download = await controller.download(sourceId, selected.map(post => post.id));
+    const parts: Buffer[] = [];
+    for await (const chunk of download.getStream()) parts.push(Buffer.from(chunk));
+    const fromApi = createRequire(join(process.cwd(), 'apps/api/package.json'));
+    const { unzipSync } = fromApi('fflate') as typeof import('../../apps/api/node_modules/fflate');
+    const files = unzipSync(Buffer.concat(parts));
+    const manifest = Fb1Archive.parse(JSON.parse(Buffer.from(files['manifest.json']).toString('utf8')));
+    expect(manifest.profile.details?.name).toBe(mock.owner);
+    expect(files[manifest.profile.avatar!.path].length).toBeGreaterThan(0);
+    expect(manifest.posts.map(post => post.id).sort()).toEqual(['pfbidTHREAD', 'pfbidVIDEO']);
+    const video = manifest.posts.find(post => post.id === 'pfbidVIDEO')!.media[0];
+    expect(video).toMatchObject({ kind: 'video', mime: 'video/mp4', position: 0 });
+    expect(files[video.path].length).toBeGreaterThan(0);
+    expect(manifest.posts.find(post => post.id === 'pfbidTHREAD')!.comments.map(comment => [comment.id, comment.parentId]).sort()).toEqual(
+      [['101', null], ['102', '101'], ['103', '102'], ['104', null]]);
 
     // A rerun that loses access to portions of the profile keeps the archive already stored.
     h.advance(MIN);
@@ -169,6 +200,19 @@ describe.skipIf(!browser)('guest Facebook source → B1', () => {
     await h.drain();
     expect(await controller.get(sourceId)).toMatchObject({ scan: { active: false, status: 'FAILED', snapshot: { name: mock.owner }, artwork: scan!.artwork } });
     expect(await h.db.sourcePost.count({ where: { sourceId } })).toBe(4);
+  }, 90_000);
+
+  it('continues from the last Facebook post without returning previous posts again', async () => {
+    const source = await h.db.source.findUniqueOrThrow({ where: { id: h.ids.sources.A1 } });
+    mock.archiveFixture = true;
+    mock.posts = Array.from({ length: 51 }, (_, i) => ({ id: 'pfbidARCHIVE' + i, text: 'Bài mẫu ' + i }));
+    const reader = h.browser.registry.reader(source.connector);
+    const first = await reader.readSince({ ...source, history: { archive: true } }, null, 10);
+    expect(first.posts).toHaveLength(50);
+    expect(first.history?.nextCursor).toBe('pfbidARCHIVE49');
+    const second = await reader.readSince({ ...source, history: { archive: true, cursor: first.history?.nextCursor } }, null, 10);
+    expect(second.posts.map(post => post.externalId)).toEqual(['pfbidARCHIVE50']);
+    expect(second.history).toMatchObject({ complete: true });
   }, 90_000);
 
   it('keeps scrolling to reach the configured limit after a card without a permalink pulls the page back', async () => {

@@ -1,0 +1,168 @@
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { GroupPostsController } from '../../apps/api/src/group-posts.controller';
+import { handleGroupPost } from '../../apps/worker-browser/src/handlers/group-post';
+import { handleTargetBrowser } from '../../apps/worker-browser/src/handlers/target-browser';
+import { FbWebPublishConnector } from '@seedingsys/connectors-fb-web';
+import { GROUP_POST_KIND, Q } from '@seedingsys/contracts';
+import { accountResource, acquireLease, releaseLease, setControl } from '@seedingsys/db';
+import { createHarness, type Harness } from '../helpers/harness';
+
+const executablePath = ['C:/Program Files/Google/Chrome/Application/chrome.exe',
+  'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe', '/usr/bin/google-chrome', '/usr/bin/chromium'].find(existsSync);
+const actor = { role: 'operator', actor: 'group-post-test' } as const;
+const groupUrl = (name: string) => `https://www.facebook.com/groups/${name}/`;
+
+describe.skipIf(!executablePath)('public Facebook group publishing', () => {
+  let harness: Harness;
+  let api: GroupPostsController;
+  let targetId: string;
+  let nodeId: string;
+  let profileRoot: string;
+  const sent: Array<{ group: string; text: string }> = [];
+  const searches: string[] = [];
+  const server = createServer(async (req, res) => {
+    if (req.url === '/me') { res.writeHead(302, { Location: '/profile.php?id=12345' }); res.end(); return; }
+    const url = new URL(req.url ?? '/', 'http://localhost');
+    if (url.pathname === '/search/groups/') {
+      const keyword = url.searchParams.get('q') ?? '';
+      searches.push(keyword);
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(keyword === 'không có nhóm' ? '<main><p>Không tìm thấy kết quả</p></main>' : `<main>
+        <section><div><a href="/groups/cong-dong/?ref=search">Cộng đồng Đà Nẵng</a></div><div>Công khai · 2,5K thành viên</div></section>
+        <section><a href="https://m.facebook.com/groups/CONG-DONG/">Cộng đồng Đà Nẵng</a><p>Nhóm công khai</p></section>
+        <section><a href="/groups/noi-bo/">Nhóm nội bộ</a><p>Nhóm riêng tư · 50 thành viên</p><p>Nhóm công khai</p></section>
+        <section><a href="/groups/chua-ro/">Chưa rõ loại nhóm</a><p>50 thành viên</p></section>
+        <section><a href="https://example.test/groups/ngoai/">Liên kết ngoài</a><p>Nhóm công khai</p></section>
+        <section><a href="/groups/12345/">Public recipes</a><p>Public group · 123 members</p></section>
+      </main>`);
+      return;
+    }
+    const group = /^\/groups\/(\w+)\//.exec(req.url ?? '')?.[1];
+    if (!group) { res.end('<h1>Hồ sơ B</h1>'); return; }
+    if (req.method === 'POST') {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(chunk);
+      sent.push({ group, text: Buffer.concat(chunks).toString('utf8') });
+      res.end('ok');
+      return;
+    }
+    if (group === 'redirect') { res.writeHead(302, { Location: '/groups/public/' }); res.end(); return; }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(`<!doctype html><main><h1>Group ${group}</h1><p>${group === 'private' ? 'Nhóm riêng tư' : 'Nhóm công khai'}</p>
+      <button onclick="document.querySelector('dialog').showModal()">Bạn viết gì đi...</button>
+      <dialog aria-label="Tạo bài viết"><div role="textbox" contenteditable="true" style="min-height:30px"></div>
+      <button onclick="submit()">Đăng</button></dialog><div id="receipt" role="status"></div></main>
+      <script>async function submit() {
+        await fetch(location.pathname, { method:'POST', body: document.querySelector('[role=textbox]').innerText });
+        document.querySelector('dialog').close();
+        document.querySelector('#receipt').innerHTML = ${JSON.stringify(group === 'pending' ? 'Bài viết của bạn đang chờ phê duyệt'
+          : `<a href="/groups/${group === 'unknown' ? 'different' : group}/posts/123/">Xem bài viết</a>`)};
+      }</script>`);
+  });
+
+  beforeAll(async () => {
+    await new Promise<void>(done => server.listen(0, '127.0.0.1', done));
+  });
+  afterAll(async () => {
+    await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+  });
+  beforeEach(async () => {
+    sent.length = 0;
+    searches.length = 0;
+    harness = await createHarness({ codes: [1] });
+    api = new GroupPostsController(harness.db, harness.clock);
+    targetId = harness.ids.targets.B1;
+    await harness.db.targetAccount.update({ where: { id: targetId }, data: { connector: 'fb-web', externalId: '12345' } });
+    nodeId = (await harness.db.workerNode.findFirstOrThrow()).id;
+    profileRoot = mkdtempSync(join(tmpdir(), 'group-post-fixture-'));
+    harness.browser.registry.addPublisher(new FbWebPublishConnector({
+      baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, profilesRoot: profileRoot, headless: true,
+      executablePath, enabledFormats: ['TEXT'], stepTimeoutMs: 4_000, uploadTimeoutMs: 10_000, verifyMode: 'caption',
+    }));
+  });
+  afterEach(async () => {
+    await harness?.close();
+    if (profileRoot) rmSync(profileRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
+
+  it('normalizes and deduplicates links and does not enqueue duplicate requests', async () => {
+    const input = { targetId, requestId: 'a'.repeat(32), text: 'Mở đầu\n\nNội dung – tiếng Việt 😀',
+      groupUrls: [groupUrl('public'), 'https://m.facebook.com/groups/PUBLIC/about?ref=share', groupUrl('pending'), groupUrl('private'), groupUrl('redirect')] };
+    await expect(api.start({ ...input, groupUrls: [...input.groupUrls, 'https://facebook.com.evil.example/groups/public'] }, actor)).rejects.toThrow(/Liên kết số 6/);
+    await expect(Promise.all([api.start(input, actor), api.start(input, actor)])).resolves.toEqual([{ count: 4 }, { count: 4 }]);
+    expect(await harness.db.outboxEvent.count({ where: { queue: Q.GroupPost } })).toBe(4);
+    await expect(api.start({ ...input, text: 'Nội dung khác' }, actor)).rejects.toThrow(/đã được dùng/);
+
+    const { runs } = await api.list();
+    for (const run of runs) await handleGroupPost(harness.browser, run.id, nodeId, 0);
+    const results = Object.fromEntries((await api.list()).runs.map(run => [run.groupUrl, run]));
+    expect(sent.sort((a, b) => a.group.localeCompare(b.group)), JSON.stringify(results)).toEqual([
+      { group: 'pending', text: input.text }, { group: 'public', text: input.text },
+    ]);
+    expect(results[groupUrl('public')]).toMatchObject({ status: 'POSTED', permalink: groupUrl('public') + 'posts/123/' });
+    expect(results[groupUrl('pending')].status).toBe('PENDING_APPROVAL');
+    expect(results[groupUrl('private')].status).toBe('FAILED');
+    expect(results[groupUrl('redirect')].status).toBe('FAILED');
+  });
+
+  it('defers under the account lease and never resubmits an unverified send', async () => {
+    await api.start({ targetId, requestId: 'b'.repeat(32), text: 'Kiểm tra kết quả không rõ', groupUrls: [groupUrl('unknown')] }, actor);
+    const run = await harness.db.targetBrowserRun.findFirstOrThrow({ where: { kind: GROUP_POST_KIND } });
+    const lease = await acquireLease(harness.db, { resource: accountResource(targetId), holder: 'busy', now: harness.clock.now(), ttlMs: 60_000 });
+    try {
+      await expect(handleGroupPost(harness.browser, run.id, nodeId, 0)).rejects.toThrow(/đang bận/);
+    } finally {
+      await releaseLease(harness.db, lease!, harness.clock.now());
+    }
+    await handleGroupPost(harness.browser, run.id, nodeId, 1);
+    await handleGroupPost(harness.browser, run.id, nodeId, 2);
+    expect(sent).toHaveLength(1);
+    expect((await api.list()).runs[0]).toMatchObject({ status: 'UNKNOWN' });
+    await expect(api.confirm(run.id, { status: 'POSTED', permalink: groupUrl('other') + 'posts/123/' }, actor)).rejects.toThrow(/đúng group/);
+    await expect(api.confirm(run.id, { status: 'PENDING_APPROVAL' }, actor)).resolves.toEqual({ status: 'PENDING_APPROVAL' });
+    await expect(api.confirm(run.id, { status: 'POSTED', permalink: groupUrl('unknown') + 'permalink/123/?ref=share' }, actor))
+      .resolves.toEqual({ status: 'POSTED' });
+    expect((await api.list()).runs[0]).toMatchObject({ status: 'POSTED', permalink: groupUrl('unknown') + 'permalink/123/' });
+    await expect(api.confirm(run.id, { status: 'FAILED' }, actor)).rejects.toThrow(/đổi trạng thái/);
+    await handleGroupPost(harness.browser, run.id, nodeId, 3);
+    expect(sent).toHaveLength(1);
+  });
+
+  it('honors a pause applied after enqueue and recovers an interrupted commit without posting', async () => {
+    await api.start({ targetId, requestId: 'c'.repeat(32), text: 'Chưa gửi', groupUrls: [groupUrl('public'), groupUrl('pending')] }, actor);
+    const [paused, interrupted] = (await api.list()).runs;
+    await harness.db.targetBrowserRun.update({ where: { id: interrupted.id }, data: { status: 'COMMITTING' } });
+    await setControl(harness.db, 'TARGET', targetId, true, actor.actor);
+    await handleGroupPost(harness.browser, paused.id, nodeId, 0);
+    await handleGroupPost(harness.browser, interrupted.id, nodeId, 1);
+    expect((await api.list()).runs).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: paused.id, status: 'FAILED' }), expect.objectContaining({ id: interrupted.id, status: 'UNKNOWN' }),
+    ]));
+    expect(sent).toHaveLength(0);
+  });
+
+  it('finds unique public group links from the keyword without sending any post', async () => {
+    const keyword = 'Đà Nẵng & hội nhóm';
+    const run = await api.search({ targetId, keyword: ` ${keyword} ` });
+    await expect(api.search({ targetId, keyword })).resolves.toEqual(run);
+    expect(await harness.db.outboxEvent.count({ where: { queue: Q.TargetBrowser } })).toBe(1);
+    await handleTargetBrowser(harness.browser, run.id, nodeId, 0);
+    await expect(api.searchResult(run.id)).resolves.toEqual({ status: 'DONE', message: null, groups: [
+      { name: 'Cộng đồng Đà Nẵng', url: groupUrl('cong-dong') }, { name: 'Public recipes', url: groupUrl('12345') },
+    ] });
+    expect(searches).toEqual([keyword]);
+    expect(sent).toHaveLength(0);
+    expect(await harness.db.outboxEvent.count({ where: { queue: Q.GroupPost } })).toBe(0);
+  });
+
+  it('returns an empty list when Facebook shows no matches', async () => {
+    const run = await api.search({ targetId, keyword: 'không có nhóm' });
+    await handleTargetBrowser(harness.browser, run.id, nodeId, 0);
+    await expect(api.searchResult(run.id)).resolves.toEqual({ status: 'DONE', message: null, groups: [] });
+  });
+});

@@ -1,7 +1,8 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { betaZodOutputFormat } from '@anthropic-ai/sdk/helpers/beta/zod';
-import { CAPTION_SYSTEM, COMMENT_PLAN_SYSTEM, EXTRACT_SYSTEM, PERSONA_INSIGHT_SYSTEM, PROMPT_VERSION, renderSource } from './prompts';
-import { CaptionSchema, CommentPlanSchema, FactsSchema, LlmRefusalError, PersonaInsightSchema, type CommentPlan, type CommentPlanInput,
+import { CAPTION_SYSTEM, COMMENT_PLAN_SYSTEM, COMMENT_ROLE_SYSTEM, EXTRACT_SYSTEM, PERSONA_INSIGHT_SYSTEM, PROMPT_VERSION, renderSource } from './prompts';
+import { CaptionSchema, CommentPlanSchema, CommentRoleSuggestionsSchema, FactsSchema, LlmRefusalError, PersonaInsightSchema, type CommentPlan, type CommentPlanInput,
+  type CommentRoleInput, type CommentRoleSuggestions,
   type LlmEditor, type PersonaInsight, type PersonaInsightInput, type RewriteInput, type RewriteOutput, type Usage } from './types';
 
 type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
@@ -58,6 +59,13 @@ export class ClaudeEditor implements LlmEditor {
 
   async summarizePersona(input: PersonaInsightInput) {
     const { parsed, usage } = await this.call<PersonaInsight>(PERSONA_INSIGHT_SYSTEM, JSON.stringify(input), betaZodOutputFormat(PersonaInsightSchema));
+    return { output: parsed, usage: [usage] };
+  }
+
+  async assignCommentRoles(input: CommentRoleInput) {
+    const { parsed, usage } = await this.call<CommentRoleSuggestions>(
+      COMMENT_ROLE_SYSTEM, JSON.stringify(input), betaZodOutputFormat(CommentRoleSuggestionsSchema),
+    );
     return { output: parsed, usage: [usage] };
   }
 

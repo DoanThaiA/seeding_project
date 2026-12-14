@@ -12,11 +12,32 @@ export function facebookUrl(value: unknown): URL | null {
   } catch { return null; }
 }
 
+/** A direct link to a Facebook group or one of its landing tabs. */
+export function facebookGroupUrl(value: string): URL | null {
+  const input = value.trim();
+  const url = facebookUrl(/^https?:\/\//i.test(input) ? input.replace(/^http:/i, 'https:') : `https://${input}`);
+  const group = url?.pathname.match(/^\/groups\/([a-z\d][\w.-]{0,159})(?:\/(?:discussion|about))?\/?$/i)?.[1].toLowerCase();
+  if (!group || /^(?:feed|discover|create|joins|your_groups|search|category|notifications|settings)$/.test(group)) return null;
+  return new URL(`https://www.facebook.com/groups/${group}/`);
+}
+
+/** A direct post permalink without tracking or a selected comment. */
+export function facebookGroupPostLink(value: string) {
+  const url = facebookUrl(value);
+  const match = url?.pathname.match(/^\/groups\/([\w.-]+)\/(posts|permalink)\/([a-z\d_]{1,160})\/?$/i);
+  if (!url || !match || url.searchParams.has('comment_id') || url.searchParams.has('reply_comment_id')) return null;
+  const group = facebookGroupUrl(`https://www.facebook.com/groups/${match[1]}/`);
+  if (!group) return null;
+  return { group, url: new URL(`${group.pathname}${match[2].toLowerCase()}/${match[3]}/`, group.origin) };
+}
+
 export function facebookPostId(url: URL) {
   const path = url.pathname.replace(/\/$/, '');
   if (path === '/story.php' || path === '/permalink.php') return url.searchParams.get('story_fbid');
   if (path === '/photo' || path === '/photo.php') return url.searchParams.get('fbid');
   if (path === '/watch') return url.searchParams.get('v');
+  const groupPermalink = path.match(/^\/groups\/[\w.-]+\/permalink\/([A-Za-z0-9_]+)$/);
+  if (groupPermalink) return groupPermalink[1];
   const composite = path.match(/\/posts\/(\d{1,30})(?::|%3a)(\d{1,30})$/i);
   if (composite) return composite[1] + ':' + composite[2];
   return path.match(/\/(?:posts|videos|reel)\/([A-Za-z0-9_]+)$/)?.[1];

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { FbGraphReadConnector } from '@seedingsys/connectors-fb-graph';
+import { ConnectorError } from '@seedingsys/connectors-core';
 import { COMMENT_STALL_MS, Q, type JobPayload } from '@seedingsys/contracts';
 import { dispatchBacklogItem, ingestPost } from '@seedingsys/db';
 import { LibraryController } from '../../apps/api/src/library.controller';
@@ -131,6 +132,59 @@ describe('comment recovery', () => {
     expect(await replayOf(grandchild.id)).toMatchObject({ status: 'POSTED', permalink: permalink + '?comment_id=500&reply_comment_id=503' });
     expect(await replayOf(orphan.id)).toMatchObject({ status: 'DRAFT' });
   });
+
+  it('retains a comment checkpoint across a transient disconnect and deduplicates the retry', async () => {
+    const post = await ingest('fb-public');
+    const root = { externalId: '301', text: 'Bình luận cha', authorName: 'A' };
+    const reply = { externalId: '302', text: 'Phản hồi', parentExternalId: '301' };
+    let attempt = 0;
+    h.browser.registry.addReader({
+      key: 'fb-public', version: 'test',
+      readSince: async () => { throw new Error('Unexpected post read'); },
+      readComments: async (_source, _post, progress) => {
+        if (++attempt === 1) {
+          await progress(1, 2, [{ position: 0, comment: root }]);
+          throw new ConnectorError('TRANSIENT', 'Mất mạng khi đọc bình luận.');
+        }
+        return { comments: [root, reply], complete: true, expectedCount: 2 };
+      },
+      fetchMedia: async () => { throw new Error('Unexpected media'); },
+    });
+    const { scanId } = await library.queueComments(post.id, actor);
+    await expect(handleCommentScan(h.browser, { scanId, archiveOnly: true })).rejects.toThrow('Mất mạng');
+    expect(await h.db.sourceComment.findMany({ where: { sourcePostId: post.id } })).toMatchObject([{ ...root, archiveOnly: true }]);
+    expect(await h.db.commentScan.findUniqueOrThrow({ where: { id: scanId } })).toMatchObject({ status: 'QUEUED', readCount: 1 });
+    await handleCommentScan(h.browser, { scanId, archiveOnly: true }, 1);
+    expect(await h.db.commentScan.findUniqueOrThrow({ where: { id: scanId } })).toMatchObject({ status: 'COMPLETE', readCount: 2 });
+    expect(await h.db.sourceComment.findMany({ where: { sourcePostId: post.id }, orderBy: { position: 'asc' } }))
+      .toMatchObject([{ ...root, archiveOnly: true }, { ...reply, archiveOnly: true }]);
+  });
+
+  it('persists a paginated thread with over 5,000 comments and nested parents without losing rows', async () => {
+    const post = await ingest('fb-public');
+    const comments = Array.from({ length: 5_200 }, (_, position) => ({
+      externalId: String(position + 1), text: 'Bình luận số ' + (position + 1),
+      parentExternalId: position % 4 ? String(position) : undefined,
+    }));
+    h.browser.registry.addReader({
+      key: 'fb-public', version: 'test',
+      readSince: async () => { throw new Error('Unexpected post read'); },
+      readComments: async (_source, _post, progress) => {
+        for (let offset = 0; offset < comments.length; offset += 200) {
+          const batch = comments.slice(offset, offset + 200);
+          await progress(offset + batch.length, comments.length, batch.map((comment, i) => ({ position: offset + i, comment })));
+        }
+        return { comments, complete: true, expectedCount: comments.length };
+      },
+      fetchMedia: async () => { throw new Error('Unexpected media'); },
+    });
+    const { scanId } = await library.queueComments(post.id, actor);
+    await handleCommentScan(h.browser, { scanId, archiveOnly: true });
+    expect(await h.db.commentScan.findUniqueOrThrow({ where: { id: scanId } })).toMatchObject({ status: 'COMPLETE', readCount: 5_200 });
+    expect(await h.db.sourceComment.count({ where: { sourcePostId: post.id } })).toBe(5_200);
+    expect(await h.db.sourceComment.findUniqueOrThrow({ where: { sourcePostId_externalId: { sourcePostId: post.id, externalId: '5200' } } }))
+      .toMatchObject({ parentExternalId: '5199', position: 5_199 });
+  }, 100_000);
 
   it('replies under a parent recorded from an encoded comment link, and refuses a reply whose parent was skipped', async () => {
     const post = await ingest('fake');

@@ -15,17 +15,21 @@ import {
 import { COMMENT_POST_IMAGE_BYTES, COMMENT_POST_IMAGE_MIME, COMMENT_POST_IMAGES,
   type CommentPostImage, type PublishSnapshot } from '@seedingsys/contracts';
 import { facebookPostId, facebookScriptPost } from '@seedingsys/domain';
-import { confirmedCommentPostIds } from './comments';
+import { confirmedCommentPostIds, confirmedThreadComments } from './comments';
 import { readPostCaption, readPostImageSources } from './comment-post';
+import { typeComposerText } from './composer';
 import type { FbWebOptions } from './config';
 import { AUDIENCE_LABEL, CHECKPOINT_TEXT, PROCESSING_TEXT, URLS, sel } from './selectors';
 import { scanFriends, type FriendProfile } from './friends';
+import { postToGroup } from './group-post';
+import { findPublicGroups } from './group-search';
 import { parseViTime } from './vi-time';
 import { readArtworkHeader, readOwnedPhoto, uploadProfilePhoto } from './profile-artwork';
 import { prepareProfileBio, readProfileIntro } from './profile-details';
 
 const norm = (s: string) => s.normalize('NFC').replace(/\s+/g, ' ').trim().toLowerCase();
 const normalizedComment = (text: string) => text.normalize('NFC').replace(/\s+/g, ' ').trim();
+const composerComment = (text: string) => text.normalize('NFC').replace(/\r\n?/g, '\n').replace(/\u00a0/g, ' ').trim();
 const storyCard = 'article,[role="article"],[data-pagelet^="FeedUnit"],[data-post]';
 const postMessage = '[data-ad-preview="message"],[data-ad-comet-preview="message"],[data-ad-rendering-role="story_message"],[data-testid="post_message"]';
 const expandCaptionAttr = 'data-sb-expand-caption';
@@ -277,6 +281,23 @@ export class FbWebSession implements PublishSession {
     return { ok, observed };
   }
 
+  private async requireFacebookSession() {
+    const state = await this.classify();
+    if (state !== 'OK') throw new ConnectorError(state === 'CHECKPOINT' ? 'CHECKPOINT' : 'SESSION_LOGGED_OUT',
+      'Phiên Facebook cần đăng nhập hoặc xác minh lại.');
+  }
+
+  async findPublicGroups(keyword: string) {
+    if (!this.checkedIdentity) throw new ConnectorError('WRONG_IDENTITY', 'Cần xác minh hồ sơ Facebook trước khi tìm group.');
+    return findPublicGroups(this.page, this.opts.baseUrl, keyword, () => this.requireFacebookSession());
+  }
+
+  async postToGroup({ group, text }: { group: URL; text: string }, beforeSubmit: () => Promise<void>) {
+    const identity = this.checkedIdentity;
+    if (!identity) throw new ConnectorError('WRONG_IDENTITY', 'Cần xác minh hồ sơ Facebook trước khi đăng vào group.');
+    return postToGroup(this.page, this.opts.baseUrl, group, text, identity, () => this.requireFacebookSession(), beforeSubmit);
+  }
+
   async replaceProfilePhoto({ kind, externalId, file, beforeSave }: Parameters<NonNullable<PublishSession['replaceProfilePhoto']>>[0]) {
     const { ok } = await this.checkIdentity(externalId);
     const identity = this.checkedIdentity;
@@ -464,6 +485,46 @@ export class FbWebSession implements PublishSession {
       }
     };
     const links = page.locator('a[href*="comment_id="]:visible');
+    const commentBox = page.getByRole('textbox', { name: /viết (?:bình luận|phản hồi|câu trả lời)|write (?:a )?(?:comment|reply)|bình luận dưới tên|^(?:trả lời|reply to)(?:\s|$)/i }).filter({ visible: true });
+    const rootBox = page.getByRole('textbox', { name: /viết bình luận|write (a )?comment|bình luận dưới tên/i }).filter({ visible: true });
+    const photoRail = page.locator('aside,[role="complementary"]').filter({ visible: true, has: commentBox });
+    const commentAnchor = (href: string) => `a[href=${JSON.stringify(href)}]:visible:not([aria-hidden="true"],[aria-hidden="true"] *,[inert] *)`;
+    let photoThreadId: string | undefined;
+    let parentHrefs: string[] = [];
+    const replyCardLabel = /^(?:phản hồi bình luận|reply by)\b/iu;
+    // The photo rail can render comment links on profile.php. Their encoded ids name the photo's story.
+    const photoProfileComment = async (href: string, url: URL) => {
+      if (!isPhoto || url.origin !== current.origin || url.pathname !== '/profile.php' ||
+        !/^\d+$/.test(url.searchParams.get('id') ?? '')) return;
+      const root = encodedComment(url.searchParams.get('comment_id'));
+      const reply = encodedComment(url.searchParams.get('reply_comment_id'));
+      const threadId = reply?.post ?? root?.post;
+      if (!threadId || (root && reply && root.post !== reply.post) || await photoRail.count() !== 1) return;
+      const card = photoRail.locator(commentAnchor(href)).locator(commentAncestor);
+      if (await card.count() === 1) return { threadId, card };
+    };
+    const boundPhotoComment = async (href: string, url: URL) => {
+      const candidate = await photoProfileComment(href, url);
+      return candidate && (candidate.threadId === photoThreadId || postIds.has(candidate.threadId)) ? candidate : undefined;
+    };
+    const isPhotoRailReply = (card: Locator) => card.evaluate((item, { selector, parentLinks, parentKey, label }) => {
+      if (!item.getClientRects().length) return false;
+      const parentAttribute = item.getAttribute('data-parent-comment-id');
+      if (parentAttribute) return parentAttribute === parentKey;
+      if (!label.test(item.getAttribute('aria-label') ?? '')) return false;
+      const ownsParent = (el: Element) => el.matches(selector) && !!el.getClientRects().length &&
+        Array.from(el.querySelectorAll('a[href]')).some(a => a.closest(selector) === el && parentLinks.includes(a.getAttribute('href')!));
+      // Photo comments put the reply list after its parent card inside a dedicated wrapper.
+      // Stop at a different comment card or branch so an equal body elsewhere cannot be a receipt.
+      for (let node: Element | null = item; node && !node.matches('aside,[role="complementary"]'); node = node.parentElement) {
+        if (node !== item && node.matches(selector)) return ownsParent(node);
+        const previous = node.previousElementSibling;
+        if (previous?.matches(selector)) return ownsParent(previous);
+        if (previous && Array.from(previous.querySelectorAll(selector)).some(card =>
+          !label.test(card.getAttribute('aria-label') ?? ''))) return false;
+      }
+      return false;
+    }, { selector: commentCard, parentLinks: parentHrefs, parentKey, label: replyCardLabel });
     /**
      * Comment cards also carry a link whose comment_id is base64 "comment:<post>_<comment>". It names the numeric
      * post id, which does not rotate the way pfbid ids do. When a card's pfbid link and its encoded link name the
@@ -488,46 +549,77 @@ export class FbWebSession implements PublishSession {
         }
       }
     };
-    const findReceipts = async () => {
+    const permalinkFor = (root: string, reply?: string | null) => {
+      const permalink = new URL(post.href);
+      permalink.searchParams.delete('comment_id');
+      permalink.searchParams.delete('reply_comment_id');
+      permalink.searchParams.set('comment_id', root);
+      if (reply) permalink.searchParams.set('reply_comment_id', reply);
+      return permalink.href;
+    };
+    const findReceipts = async (baseline = false) => {
       await learnAliases();
       const found: Array<{ externalId: string; permalink: string; href: string }> = [];
       for (const href of await links.evaluateAll(nodes => nodes.map(el => el.getAttribute('href')!))) {
         const url = new URL(href, current);
-        if (!belongsToPost(url) && !possiblePhotoStory(url)) continue;
-        const root = commentKey(url.searchParams.get('comment_id'));
-        const reply = commentKey(url.searchParams.get('reply_comment_id'));
+        let root = commentKey(url.searchParams.get('comment_id'));
+        let reply = commentKey(url.searchParams.get('reply_comment_id'));
+        const railComment = baseline && !parentId ? await photoProfileComment(href, url) : await boundPhotoComment(href, url);
+        if (parentId && railComment && root && !reply && root !== rootId && root !== parentKey && await isPhotoRailReply(railComment.card)) {
+          reply = root;
+          root = rootId;
+        }
+        if (!parentId && railComment && await railComment.card.evaluate((card, { selector, label }) =>
+          label.test(card.getAttribute('aria-label') ?? '') || card.hasAttribute('data-parent-comment-id') ||
+          !!card.parentElement?.closest(selector), { selector: commentCard, label: replyCardLabel })) continue;
         const externalId = parentId ? (root === rootId ? reply : null) : (reply ? null : root);
-        if (!externalId || !/^[A-Za-z0-9_:-]{1,150}$/.test(externalId)) continue;
+        if (!externalId || externalId === parentKey || !/^[A-Za-z0-9_:-]{1,150}$/.test(externalId)) continue;
+        if (!belongsToPost(url) && !possiblePhotoStory(url) && !railComment) continue;
         // Store the link on the destination post's own URL so later checks compare like with like.
-        const permalink = new URL(post.href);
-        permalink.searchParams.delete('comment_id');
-        permalink.searchParams.delete('reply_comment_id');
-        permalink.searchParams.set('comment_id', root!);
-        if (reply) permalink.searchParams.set('reply_comment_id', reply);
-        found.push({ externalId, permalink: permalink.href, href });
+        found.push({ externalId, permalink: permalinkFor(root!, reply), href });
       }
       return found;
     };
-    const commentBox = page.getByRole('textbox', { name: /viết (?:bình luận|phản hồi|câu trả lời)|write (?:a )?(?:comment|reply)|bình luận dưới tên|^(?:trả lời|reply to)(?:\s|$)/i }).filter({ visible: true });
-    const rootBox = page.getByRole('textbox', { name: /viết bình luận|write (a )?comment|bình luận dưới tên/i }).filter({ visible: true });
     let editor = rootBox;
     if (parentId) {
       let parent: Locator | undefined;
-      let parentHrefs: string[] = [];
       const parentDeadline = Date.now() + Math.min(9000, this.opts.stepTimeoutMs);
       do {
         await learnAliases();
         const hrefs = new Set(await links.evaluateAll(nodes => nodes.map(el => el.getAttribute('href')!)));
+        const rootThreads = new Set<string>();
+        if (isPhoto && rootId && rootId !== parentKey) {
+          for (const href of hrefs) {
+            const url = new URL(href, current);
+            if (commentKey(url.searchParams.get('comment_id')) !== rootId || url.searchParams.has('reply_comment_id')) continue;
+            const photoComment = await photoProfileComment(href, url);
+            if (photoComment) rootThreads.add(photoComment.threadId);
+          }
+        }
         parentHrefs = [];
+        const threads = new Set<string>();
         for (const href of hrefs) {
           const url = new URL(href, current);
-          if (commentKey(url.searchParams.get('comment_id')) !== rootId ||
-            (commentKey(url.searchParams.get('reply_comment_id')) ?? rootId) !== parentKey || !await confirmReceiptPost(url)) continue;
-          const card = page.locator(`a[href=${JSON.stringify(href)}]:visible`).locator(commentAncestor);
+          const linkRoot = commentKey(url.searchParams.get('comment_id'));
+          const linkReply = commentKey(url.searchParams.get('reply_comment_id'));
+          const regular = linkRoot === rootId && (linkReply ?? rootId) === parentKey;
+          const compact = !linkReply && linkRoot === parentKey && rootThreads.size === 1;
+          if (!regular && !compact) continue;
+          let card = page.locator(commentAnchor(href)).locator(commentAncestor);
+          if (!regular || !await confirmReceiptPost(url)) {
+            const photoComment = await photoProfileComment(href, url);
+            if (!photoComment || (!regular && (!rootThreads.has(photoComment.threadId) ||
+              !await photoComment.card.evaluate((item, label) => label.test(item.getAttribute('aria-label') ?? ''), replyCardLabel)))) continue;
+            threads.add(photoComment.threadId);
+            card = photoComment.card;
+          }
           parent = parent ? parent.or(card) : card;
           parentHrefs.push(href);
         }
-        if (parent && await parent.count() === 1) break;
+        if (parent && threads.size <= 1 && await parent.count() === 1) {
+          photoThreadId = threads.values().next().value;
+          break;
+        }
         parent = undefined;
         await page.waitForTimeout(300);
       } while (Date.now() < parentDeadline);
@@ -549,7 +641,9 @@ export class FbWebSession implements PublishSession {
       await page.getByRole('button', { name: /^(?:Bình luận|Comment)(?:, [\d.,]+[KkMTr]* (?:bình luận|comments?))?$/i }).filter({ visible: true }).click();
       await rootBox.waitFor({ state: 'visible', timeout: 10_000 });
     }
-    const existing = new Set((await findReceipts()).map(c => c.externalId));
+    if (isPhoto) for (const id of await confirmedCommentPostIds(page, postId)) postIds.add(id);
+    const existing = new Set((await findReceipts(true)).map(c => c.externalId));
+    for (const comment of await confirmedThreadComments(page, postId, [...postIds])) existing.add(comment.externalId);
     if (parentId || text.includes('\n')) {
       // Enter sends the comment: write line by line with Shift+Enter, as the post composer does.
       // Select-all + Delete also clears the "@Tên" mention Facebook pre-fills in a reply box.
@@ -557,7 +651,7 @@ export class FbWebSession implements PublishSession {
       else await editor.click();
       await page.keyboard.press('ControlOrMeta+A');
       await page.keyboard.press('Delete');
-      const lines = text.split('\n');
+      const lines = text.replace(/\r\n?/g, '\n').split('\n');
       for (const [i, line] of lines.entries()) {
         if (line) await page.keyboard.insertText(line);
         if (i < lines.length - 1) await page.keyboard.press('Shift+Enter');
@@ -568,52 +662,76 @@ export class FbWebSession implements PublishSession {
     const focused = await editor.and(page.locator(':focus')).elementHandle();
     const written = await focused.evaluate(el => el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement ? el.value : (el as HTMLElement).innerText);
     const expectedText = normalizedComment(text);
-    if (normalizedComment(written) !== expectedText) throw new ConnectorError('UI_UNEXPECTED', 'Nội dung bình luận xem trước không khớp.');
+    if (composerComment(written) !== composerComment(text)) throw new ConnectorError('UI_UNEXPECTED', 'Nội dung bình luận xem trước không khớp.');
     const submitDeadline = Date.now() + 15_000;
     await beforeSubmit();
     const submitTime = submitDeadline - Date.now();
     if (submitTime <= 0) throw new ConnectorError('TRANSIENT', 'Lượt gửi bình luận đã hết hiệu lực.');
+    const submittedAt = Date.now();
     await focused.press('Enter', { timeout: submitTime });
     const photoStory = isPhoto || albumPhotos.length >= 2;
     // A photo receipt may need its story opened in another tab (up to 8 s) before it counts.
-    const deadline = Date.now() + this.opts.stepTimeoutMs + (photoStory ? 8000 : 0);
-    const readbackAt = photoStory ? Date.now() + Math.min(3500, this.opts.stepTimeoutMs / 2) : Infinity;
+    const deadline = Date.now() + this.opts.stepTimeoutMs + (photoStory ? 8000 : 5000);
+    const readbackAt = Date.now() + Math.min(photoStory ? 3500 : 5000, this.opts.stepTimeoutMs / 2);
+    const isCommentAuthor = (href: string) => {
+      if (!URL.canParse(href, current)) return false;
+      const url = new URL(href, current);
+      return url.origin === current.origin && profileIdentity(url)?.toLowerCase() === this.checkedIdentity;
+    };
     let refreshed = false;
     while (Date.now() < deadline) {
       const matches = new Map<string, { externalId: string; permalink: string }>();
-      for (const candidate of (await findReceipts()).filter(c => !existing.has(c.externalId))) {
-        const receipt = page.locator(`a[href=${JSON.stringify(candidate.href)}]:visible`).locator(commentAncestor);
+      const visibleReceipts = refreshed && !photoStory ? [] : await findReceipts();
+      for (const candidate of visibleReceipts.filter(c => !existing.has(c.externalId))) {
+        const url = new URL(candidate.href, current);
+        const verifiedPhotoComment = await boundPhotoComment(candidate.href, url);
+        const receipt = verifiedPhotoComment?.card ?? page.locator(commentAnchor(candidate.href)).locator(commentAncestor);
         if (await receipt.count() !== 1) continue;
         const expand = receipt.getByText(/^(?:Xem thêm|See more)$/i).filter({ visible: true });
         if (await expand.count() === 1) await expand.first().click({ timeout: 1000 }).catch(() => undefined);
         const details = await receipt.evaluate((card, selector) => {
           const bodies = Array.from(card.querySelectorAll<HTMLElement>('[data-comment-text],[data-ad-preview="message"],[dir="auto"]'))
             .filter(el => el.closest(selector) === card && el.getClientRects().length && !el.closest('a,button,[role="button"],h2,h3,h4,[role="heading"]'));
-          const text = bodies.filter(el => !bodies.some(other => other !== el && other.contains(el))).map(el => el.innerText.trim()).join('\n');
+          const explicit = bodies.filter(el => el.matches('[data-comment-text],[data-ad-preview="message"]'));
+          const prose = bodies.filter(el => el.hasAttribute('lang'));
+          const messages = explicit.length ? explicit : prose.length ? prose : bodies;
+          const text = messages.filter(el => !messages.some(other => other !== el && other.contains(el))).map(el => el.innerText.trim()).join('\n');
           const namedAuthor = '[data-comment-author] a,a[data-comment-author],h2 a,h3 a,h4 a,[role="heading"] a';
-          const firstBody = bodies[0];
+          const firstBody = messages[0];
           const authors = Array.from(card.querySelectorAll<HTMLAnchorElement>(`${namedAuthor},a[role="link"]`))
             .filter(el => el.closest(selector) === card && el.getClientRects().length && (el.matches(namedAuthor) ||
               (el.innerText.trim() && firstBody && (el.compareDocumentPosition(firstBody) & Node.DOCUMENT_POSITION_FOLLOWING))))
             .map(el => el.href);
           return { text, authors };
         }, commentCard);
-        if (normalizedComment(details.text) !== expectedText || !details.authors.some(href => {
-          const url = new URL(href);
-          return url.origin === current.origin && profileIdentity(url)?.toLowerCase() === this.checkedIdentity;
-        })) continue;
-        if (await confirmReceiptPost(new URL(candidate.href, current))) {
+        if (normalizedComment(details.text) !== expectedText || !details.authors.some(isCommentAuthor)) continue;
+        if (verifiedPhotoComment || await confirmReceiptPost(url)) {
           matches.set(candidate.externalId, { externalId: candidate.externalId, permalink: candidate.permalink });
+        }
+      }
+      if (refreshed && !matches.size) {
+        // Read the exact thread after reload. An older matching comment can appear only after reload,
+        // so require its server timestamp as well as the original author, body and parent.
+        for (const comment of await confirmedThreadComments(page, postId, [...postIds])) {
+          const { externalId, authorProfileUrl, authorExternalId, date, parentExternalId } = comment;
+          const createdAt = Date.parse(date ?? '');
+          if (!/^\d+$/.test(externalId) || externalId === parentKey || existing.has(externalId) ||
+            !(createdAt >= Math.floor(submittedAt / 1000) * 1000 && createdAt <= Date.now() + 5000) ||
+            (commentKey(parentExternalId ?? null) ?? undefined) !== (parentKey ?? undefined) ||
+            normalizedComment(comment.text) !== expectedText ||
+            (authorExternalId !== this.checkedIdentity && !(authorProfileUrl && isCommentAuthor(authorProfileUrl)))) continue;
+          matches.set(externalId, { externalId, permalink: parentKey ? permalinkFor(rootId!, externalId) : permalinkFor(externalId) });
         }
       }
       if (matches.size > 1) return null;
       if (matches.size === 1) return matches.values().next().value ?? null;
       if (!refreshed && Date.now() >= readbackAt && deadline - Date.now() > 2000) {
         refreshed = true;
-        // A photo viewer can keep its optimistic comment card without the permanent story link.
+        // A comment may appear on the server before Facebook renders a permanent link in the composer.
         const response = await page.reload({ waitUntil: 'domcontentloaded', timeout: deadline - Date.now() }).catch(() => null);
         const opened = new URL(page.url());
         if (!response?.ok() || opened.origin !== current.origin || facebookPostId(opened) !== postId) return null;
+        if (isPhoto) for (const id of await confirmedCommentPostIds(page, postId)) postIds.add(id);
       }
       await page.waitForTimeout(500);
     }
@@ -641,15 +759,7 @@ export class FbWebSession implements PublishSession {
     });
 
     this.lastCaption = snapshot.caption;
-    await this.step('type-caption', async () => {
-      const box = sel.textbox(dlg);
-      await box.click();
-      const lines = snapshot.caption.split('\n');
-      for (const [i, line] of lines.entries()) {
-        if (line) await this.page.keyboard.insertText(line);
-        if (i < lines.length - 1) await this.page.keyboard.press('Shift+Enter');
-      }
-    });
+    await this.step('type-caption', () => typeComposerText(this.page, sel.textbox(dlg), snapshot.caption));
 
     if (media.length) {
       await this.step('attach-media', async () => {

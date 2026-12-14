@@ -1,0 +1,68 @@
+'use client';
+
+import { useRef, useState, type FormEvent } from 'react';
+import { useRouter } from 'next/navigation';
+import { GROUP_POST_MAX_GROUPS, GROUP_POST_MAX_TEXT } from '@seedingsys/contracts';
+import { bff } from '@/components/client';
+import { GroupSearchPicker } from './GroupSearchPicker';
+
+export function GroupPostForm({ targets }: { targets: Array<{ id: string; code: string; name: string }> }) {
+  const router = useRouter();
+  const lastRequest = useRef<{ id: string; draft: string } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState<{ text: string; error?: boolean } | null>(null);
+  const [targetId, setTargetId] = useState('');
+  const [links, setLinks] = useState('');
+  const groupUrls = [...new Set(links.split(/\r?\n/).map(line => line.trim()).filter(Boolean))];
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (busy) return;
+    const values = new FormData(event.currentTarget);
+    const text = String(values.get('text') ?? '');
+    if (!groupUrls.length || groupUrls.length > GROUP_POST_MAX_GROUPS || !text.trim()) {
+      setNotice({ error: true, text: `Nhập nội dung và từ 1 đến ${GROUP_POST_MAX_GROUPS} liên kết group.` });
+      return;
+    }
+    const data = { targetId, groupUrls, text };
+    const draft = JSON.stringify(data);
+    if (lastRequest.current?.draft !== draft) {
+      const bytes = crypto.getRandomValues(new Uint8Array(16));
+      lastRequest.current = { draft, id: Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('') };
+    }
+    setBusy(true);
+    setNotice(null);
+    const response = await bff<{ count: number }>('POST', 'group-posts', { ...data, requestId: lastRequest.current.id });
+    if (response.ok) {
+      setLinks('');
+      lastRequest.current = null;
+      setNotice({ text: `Đã đưa ${response.data.count} lượt đăng vào hàng chờ.` });
+      router.refresh();
+    } else {
+      setNotice({ text: response.error, error: true });
+    }
+    setBusy(false);
+  }
+
+  return <form className="card" onSubmit={submit}>
+    <h2>Soạn bài</h2>
+    <label className="field">Hồ sơ Facebook B
+      <select name="targetId" value={targetId} onChange={event => setTargetId(event.target.value)} required disabled={busy || !targets.length}>
+        <option value="" disabled>Chọn hồ sơ B</option>
+        {targets.map(target => <option key={target.id} value={target.id}>{target.code} · {target.name}</option>)}
+      </select>
+    </label>
+    <GroupSearchPicker key={targetId} targetId={targetId} groupUrls={groupUrls} setGroupUrls={urls => setLinks(urls.join('\n'))} disabled={busy} />
+    <label className="field">Danh sách group đăng bài
+      <textarea name="groupUrls" rows={4} required disabled={busy} value={links} onChange={event => setLinks(event.target.value)}
+        aria-describedby="group-links-help" placeholder="Chọn từ kết quả tìm kiếm hoặc dán link group" />
+      <small id="group-links-help" className="muted">Đã chọn {groupUrls.length}/{GROUP_POST_MAX_GROUPS} group. Có thể dán mỗi dòng một link.</small>
+    </label>
+    <label className="field">Nội dung bài đăng
+      <textarea name="text" rows={8} maxLength={GROUP_POST_MAX_TEXT} required disabled={busy} />
+    </label>
+    {!targets.length && <p className="muted">Cần một hồ sơ B đang bật và đã cấu hình phiên Facebook.</p>}
+    <button type="submit" className="primary" disabled={busy || !targets.length}>{busy ? 'Đang gửi…' : 'Đăng vào group'}</button>
+    {notice && <p className={notice.error ? 'err' : undefined} role={notice.error ? 'alert' : 'status'}>{notice.text}</p>}
+  </form>;
+}

@@ -17,6 +17,8 @@ export interface MockPost {
   timelineCaptionHtml?: string;
   omitPhotoAttachment?: boolean;
   photoReceiptAfterReload?: boolean;
+  structuredReceiptAfterReload?: boolean;
+  photoProfileReceipt?: 'attached' | 'unrelated';
   storyAlias?: string;
   albumPhotos?: string[];
   reel?: boolean;
@@ -50,6 +52,7 @@ export class MockFb {
   directReplyLabel = 'Viết phản hồi';
   /** Real UI: comment links on a photo point at the photo's story by a pfbid id. */
   pfbidPhotoStory = false;
+  photoProfileCommentLinks: 'rail' | 'single-id' | 'outside-rail' | false = false;
   /** Real UI: comment links use a pfbid absent from the page data; an encoded profile link names the numeric post. */
   rotatingPfbid = false;
   commentReceiptMode: 'normal' | 'profile-link' | 'related-post' | 'wrong-author' | 'wrong-text' = 'normal';
@@ -57,7 +60,7 @@ export class MockFb {
   artwork?: { avatar: string; cover: string | null };
   artworkSaves: Array<{ kind: 'avatar' | 'cover'; name: string; size: number; share: boolean }> = [];
   bio?: string;
-  comments: Array<{ postId: string; id: string; parentId?: string; rootId?: string; text: string }> = [];
+  comments: Array<{ postId: string; id: string; parentId?: string; rootId?: string; text: string; at?: number }> = [];
   private n = 0;
   private server!: Server;
   baseUrl = '';
@@ -161,7 +164,9 @@ export class MockFb {
       for await (const chunk of req) raw += chunk;
       const { text, parentId } = JSON.parse(raw);
       const parent = this.comments.find(comment => comment.postId === post.id && comment.id === parentId);
-      const comment = { postId: post.id, id: 'c' + (this.comments.length + 1), text, parentId, rootId: parent?.rootId ?? parent?.id };
+      const numericId = post.structuredReceiptAfterReload || (photoViewer && this.photoProfileCommentLinks);
+      const id = numericId ? String(600 + this.comments.length) : 'c' + (this.comments.length + 1);
+      const comment = { postId: post.id, id, text, parentId, rootId: parent?.rootId ?? parent?.id, at: Date.now() };
       this.comments.push(comment);
       return send(200, JSON.stringify(comment), 'application/json');
     }
@@ -211,6 +216,15 @@ export class MockFb {
 
   private postPage(post: MockPost, photoViewer: boolean, alternateStory: boolean) {
     const items = this.comments.filter(c => c.postId === post.id);
+    const threadFixture = post.structuredReceiptAfterReload ? { result: { data: { node_v2: {
+      id: post.id, comet_sections: { content: { story: {} } }, feedback: { comment_list_renderer: { feedback: {
+        comment_rendering_instance: { comments: { nodes: items.map(item => ({
+          __typename: 'Comment', id: item.id, legacy_fbid: item.id, body: { text: item.text }, author: { id: this.userId },
+          created_time: Math.floor((item.at ?? Date.now() - 120_000) / 1000),
+        })) } },
+      } } },
+    } } } } : undefined;
+    const profileLinks = photoViewer && this.photoProfileCommentLinks;
     const alternatePath = `/tester/posts/pfbid0Zz${post.id}`;
     const story = photoViewer && this.pfbidPhotoStory ? 'pfbid0Story' + post.id : post.storyAlias ?? post.id;
     const commentPath = photoViewer || post.storyAlias ? JSON.stringify(`/permalink.php?story_fbid=${story}&id=${this.userId}`)
@@ -228,13 +242,22 @@ export class MockFb {
       } } } })}</script>` : `<article data-post="${post.id}"><h2><a href="${authorPath}">Hồ sơ thử nghiệm</a></h2>
         <p data-testid="post_message" style="white-space:pre-wrap">${esc(post.caption)}</p></article><article data-post="related"><p data-testid="post_message">Bài gợi ý</p></article>`);
     return `<main>${preview || `<p>${esc(post.caption)}</p>`}${post.video ? '<video style="width:120px;height:160px"></video>' : ''}
+      ${photoViewer && post.photoProfileReceipt ? `<script type="application/json">${JSON.stringify({
+        result: { data: { node: {
+          __typename: 'Photo', id: post.photoProfileReceipt === 'attached' ? post.photoId : '999',
+          container_story: { id: Buffer.from(`S:_I${this.userId}:${post.id}:${post.id}`).toString('base64') },
+        } } },
+      })}</script>` : ''}
       ${!photoViewer && post.photoId && !post.omitPhotoAttachment ? `<a href="/photo/?fbid=${post.photoId}">Ảnh của bài viết</a>` : ''}
       ${post.albumPhotos?.map(id => `<a href="/photo/?fbid=${id}&amp;set=pcb.${post.id}">Ảnh album</a>`).join('') ?? ''}
       ${post.albumPhotos ? `<a href="/photo/?fbid=${alternateStory ? '991' : '992'}">Ảnh đề xuất</a>` : ''}
-      <section id="comments"></section><textarea aria-label="Viết bình luận"></textarea>
+      ${profileLinks === 'outside-rail' ? '<section id="comments"></section>' : ''}
+      ${profileLinks ? '<aside>' : ''}${profileLinks !== 'outside-rail' ? '<section id="comments"></section>' : ''}
+      <textarea aria-label="Viết bình luận"></textarea>${profileLinks ? '</aside>' : ''}
       ${this.pfbidCommentLinks ? `<script type="application/json">${JSON.stringify({ result: { data: { node_v2: {
         id: post.id, permalink_url: alternatePath, comet_sections: { content: { story: {} } },
       } } } })}</script>` : ''}
+      ${threadFixture ? `<script type="application/json">${JSON.stringify(threadFixture).replace(/</g, '\\u003c')}</script>` : ''}
       <script>
         const comments = document.querySelector('#comments');
         const editor = document.querySelector('textarea');
@@ -242,7 +265,7 @@ export class MockFb {
         function add(comment) {
           const article = document.createElement('article');
           const text = document.createElement('div');
-          text.setAttribute('data-comment-text', '');
+          ${photoViewer && post.photoProfileReceipt ? `text.setAttribute('dir', 'auto'); text.setAttribute('lang', 'vi');` : `text.setAttribute('data-comment-text', '');`}
           text.textContent = comment.text${this.commentReceiptMode === 'wrong-text' ? " + ' sai'" : ''};
           const author = document.createElement('a');
           author.href = ${JSON.stringify(authorPath)};
@@ -252,12 +275,20 @@ export class MockFb {
           ${this.rotatingPfbid ? `const encoded = document.createElement('a');
           encoded.href = '/profile.php?id=${this.userId}&comment_id=' + encodeURIComponent(btoa('comment:${post.id}_' + comment.id));
           article.append(encoded);` : ''}
-          link.href = ${commentPath} + '${photoViewer || post.storyAlias || this.rotatingPfbid ? '&' : '?'}comment_id=' + (comment.rootId || comment.id) + (comment.parentId ? '&reply_comment_id=' + comment.id : '')${this.pfbidCommentLinks ? " + '&__cft__[0]=z'" : ''};
+          ${profileLinks ? `const encodedId = id => encodeURIComponent(btoa('comment:${post.id}_' + id));
+          link.href = '/profile.php?id=${this.userId}&comment_id=' + encodedId(${profileLinks === 'single-id' ? 'comment.id' : 'comment.rootId || comment.id'})
+            + (${profileLinks !== 'single-id'} && comment.parentId ? '&reply_comment_id=' + encodedId(comment.id) : '');`
+            : `link.href = ${commentPath} + '${photoViewer || post.storyAlias || this.rotatingPfbid ? '&' : '?'}comment_id=' + (comment.rootId || comment.id) + (comment.parentId ? '&reply_comment_id=' + comment.id : '')${this.pfbidCommentLinks ? " + '&__cft__[0]=z'" : ''};`}
           link.textContent = 'Vừa xong';
           const reply = document.createElement('button');
           reply.textContent = 'Phản hồi';
           reply.onclick = () => { parentId = comment.id; editor.setAttribute('aria-label', ${JSON.stringify(this.directReplyLabel)}); editor.focus(); };
           article.append(author, text, link, reply);
+          ${photoViewer && post.photoProfileReceipt ? `
+          const timestamp = document.createElement('span');
+          timestamp.setAttribute('dir', 'auto');
+          timestamp.textContent = '10 phút';
+          article.append(timestamp);` : ''}
           ${photoViewer && post.photoReceiptAfterReload ? `
           text.textContent = comment.text.slice(0, 8);
           const more = document.createElement('button');
@@ -266,16 +297,25 @@ export class MockFb {
           article.append(more);` : ''}
           article.dataset.mockComment = comment.id;
           const host = ${this.nestedReplies} && comment.parentId && document.querySelector('[data-mock-comment="' + comment.parentId + '"]');
-          (host || comments).append(article);
+          ${profileLinks === 'single-id' ? `
+          article.setAttribute('aria-label', comment.parentId ? 'Phản hồi bình luận của tác giả' : 'Bình luận dưới tên tác giả');
+          const thread = document.createElement('div');
+          thread.append(article, document.createElement('div'));
+          if (comment.parentId) {
+            const parent = document.querySelector('[data-mock-comment="' + comment.parentId + '"]');
+            parent?.nextElementSibling.append(thread);
+          } else {
+            comments.append(thread);
+          }` : '(host || comments).append(article);'}
         }
-        const saved = ${JSON.stringify(items).replace(/</g, '\\u003c')};
+        const saved = ${JSON.stringify(threadFixture ? [] : items).replace(/</g, '\\u003c')};
         ${photoViewer && post.photoReceiptAfterReload ? 'setTimeout(() => saved.forEach(add), 550);' : 'saved.forEach(add);'}
         editor.onkeydown = async e => {
           if (e.key !== 'Enter' || e.shiftKey) return;
           e.preventDefault();
           const response = await fetch(location.pathname + location.search, { method: 'POST', body: JSON.stringify({ text: editor.value, parentId }) });
           const comment = await response.json();
-          ${photoViewer && post.photoReceiptAfterReload ? '' : 'add(comment);'}
+          ${(photoViewer && post.photoReceiptAfterReload) || threadFixture ? '' : 'add(comment);'}
           editor.value = '';
         };
       </script></main>`;

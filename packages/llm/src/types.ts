@@ -60,6 +60,22 @@ export interface CommentPlanInput {
     profile: PersonaInsight | null }[];
 }
 
+export const CommentRoleSuggestionsSchema = z.object({
+  assignments: z.array(z.object({
+    key: z.string(),
+    targetCode: z.string().nullable(),
+    gender: z.enum(['MALE', 'FEMALE', 'UNKNOWN']),
+    reason: z.string(),
+  })),
+});
+export type CommentRoleSuggestions = z.infer<typeof CommentRoleSuggestionsSchema>;
+
+export interface CommentRoleInput {
+  caption: string;
+  commenters: Array<{ key: string; name: string | null; examples: string[] }>;
+  personas: CommentPlanInput['personas'];
+}
+
 export interface RewriteInput {
   sourceText: string;
   albumTitle?: string | null;
@@ -87,6 +103,7 @@ export interface LlmEditor {
   readonly modelId: string;
   rewrite(input: RewriteInput): Promise<{ output: RewriteOutput; usage: Usage[] }>;
   planComments?(input: CommentPlanInput): Promise<{ output: CommentPlan; usage: Usage[] }>;
+  assignCommentRoles?(input: CommentRoleInput): Promise<{ output: CommentRoleSuggestions; usage: Usage[] }>;
   summarizePersona?(input: PersonaInsightInput): Promise<{ output: PersonaInsight; usage: Usage[] }>;
 }
 

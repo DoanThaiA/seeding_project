@@ -15,6 +15,9 @@ import { CommentScriptsController } from './comment-scripts.controller';
 import { CommentPreviewsController } from './comment-previews.controller';
 import { ScheduleController } from './schedule.controller';
 import { SourceProfileScanController } from './source-profile-scan.controller';
+import { FriendCollectionsController } from './friend-collections.controller';
+import { CommentRolesController } from './comment-roles.controller';
+import { GroupPostsController } from './group-posts.controller';
 import { createStore } from '@seedingsys/storage';
 import { CLOCK, CONFIG, DB, STORE } from './tokens';
 
@@ -22,7 +25,8 @@ const cfg = loadConfig();
 
 @Module({
   controllers: [OpsController, ConfigController, ImportController, LibraryController, ProfileArtworkController,
-    ProfileDetailsController, PersonasController, CommentPreviewsController, CommentScriptsController, ScheduleController, SourceProfileScanController],
+    ProfileDetailsController, PersonasController, CommentPreviewsController, CommentScriptsController, ScheduleController, SourceProfileScanController,
+    FriendCollectionsController, CommentRolesController, GroupPostsController],
   providers: [
     { provide: CONFIG, useValue: cfg },
     { provide: DB, useValue: createDb(cfg.DATABASE_URL) },

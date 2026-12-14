@@ -1,8 +1,8 @@
-import { ConnectorError, type ReadCommentsResult, type SourceRef } from '@seedingsys/connectors-core';
-import { Q } from '@seedingsys/contracts';
+import { ConnectorError, type ReadCommentProgress, type ReadCommentsResult, type SourceRef } from '@seedingsys/connectors-core';
+import { Q, SOURCE_PROFILE_SCAN_SETTLE_MS } from '@seedingsys/contracts';
 import { activeKillSwitch, assertLeaseHeld, enqueue, heartbeatLease, prepareCommentDrafts, releaseFinishedProfileScanAccount,
   releaseLease, tx, type Lease, type Tx } from '@seedingsys/db';
-import { isFacebookTimelineReader, removeAdvertisingLinks, RetryLaterError } from '@seedingsys/domain';
+import { isFacebookTimelineReader, RetryLaterError } from '@seedingsys/domain';
 import type { BrowserCtx } from '../ctx';
 import { SourceReadAccountBusy, claimSourceReadAccount } from '../runtime/source-read-account';
 
@@ -48,6 +48,23 @@ export async function handleCommentScan(ctx: BrowserCtx, { scanId, readTargetId,
     let lastRead = -1;
     let lastExpected: number | undefined;
     let lastHeartbeat = +ctx.clock.now();
+    const checkWritable = async (t: Tx, now: Date) => {
+      if (sourceKey) {
+        await t.$queryRaw`SELECT id FROM sources WHERE id=${source.id}::uuid FOR SHARE`;
+        if (!await t.source.findFirst({ where: sourceKey, select: { id: true } })) {
+          throw new ConnectorError('SOURCE_UNREADABLE', 'Nguồn A đã đổi cấu hình hoặc làm lại kho.');
+        }
+      }
+      const [current] = await t.$queryRaw<Array<{ archived_at: Date | null }>>`
+        SELECT archived_at FROM source_posts WHERE id=${post.id}::uuid FOR SHARE`;
+      if (!current || current.archived_at) throw new ConnectorError('SOURCE_UNREADABLE', 'Bài nguồn không còn trong kho đang hoạt động.');
+      if (accountLease && !await assertLeaseHeld(t, accountLease, now)) throw new RetryLaterError('Phiên đọc đã hết hiệu lực.');
+      if (accountReservation && !await assertLeaseHeld(t, accountReservation, now)) throw new RetryLaterError('Phiên quét hồ sơ đã hết hiệu lực.');
+      if (await activeKillSwitch(t, { sourceId: source.id, connector: source.connector }) ||
+        (accountTargetId && await activeKillSwitch(t, { targetId: accountTargetId, connector: 'fb-web' }))) {
+        throw new ConnectorError('SOURCE_UNREADABLE', 'Nguồn hoặc phiên đọc đã được tạm dừng.');
+      }
+    };
     // IDs from this post help identify a rotated permalink or encoded reply link on a re-scan.
     const [known, revision] = isFacebookTimelineReader(source.connector) ? await Promise.all([
       ctx.db.sourceComment.findMany({
@@ -68,39 +85,33 @@ export async function handleCommentScan(ctx: BrowserCtx, { scanId, readTargetId,
         postedAt: post.postedAt ?? undefined,
       } : undefined,
     },
-      async (readCount, expectedCount) => {
+      async (readCount, expectedCount, checkpoint) => {
         const now = ctx.clock.now();
         const heartbeatDue = +now - lastHeartbeat >= HEARTBEAT_MS;
         if (heartbeatDue) {
           if (accountLease && !await heartbeatLease(ctx.db, accountLease, LEASE_MS, now)) {
             throw new RetryLaterError('Phiên đọc đã hết hiệu lực. Hệ thống sẽ thử lại.');
           }
+          if (accountReservation && !await heartbeatLease(ctx.db, accountReservation, SOURCE_PROFILE_SCAN_SETTLE_MS, now)) {
+            throw new RetryLaterError('Phiên quét hồ sơ đã hết hiệu lực. Hệ thống sẽ thử lại.');
+          }
           lastHeartbeat = +now;
         }
-        if (!heartbeatDue && lastRead === readCount && lastExpected === expectedCount) return;
+        if (!checkpoint?.length && !heartbeatDue && lastRead === readCount && lastExpected === expectedCount) return;
         lastRead = readCount;
         lastExpected = expectedCount;
-        await ctx.db.commentScan.updateMany({ where: { id: scanId, status: 'RUNNING' }, data: {
+        const update = (t: Tx) => t.commentScan.updateMany({ where: { id: scanId, status: 'RUNNING' }, data: {
           readCount, expectedCount: expectedCount ?? null, updatedAt: now,
         } });
+        if (!checkpoint?.length) await update(ctx.db);
+        else await tx(ctx.db, async t => {
+          await checkWritable(t, now);
+          if ((await update(t)).count) await storeCommentRows(t, post.id, checkpoint, now, true);
+        }, 30_000);
       });
     await tx(ctx.db, async t => {
       const now = ctx.clock.now();
-      if (sourceKey) {
-        await t.$queryRaw`SELECT id FROM sources WHERE id=${source.id}::uuid FOR SHARE`;
-        if (!await t.source.findFirst({ where: sourceKey, select: { id: true } })) {
-          throw new ConnectorError('SOURCE_UNREADABLE', 'Nguồn A đã đổi cấu hình hoặc làm lại kho.');
-        }
-      }
-      const [current] = await t.$queryRaw<Array<{ archived_at: Date | null }>>`
-        SELECT archived_at FROM source_posts WHERE id=${post.id}::uuid FOR SHARE`;
-      if (!current || current.archived_at) throw new ConnectorError('SOURCE_UNREADABLE', 'Bài nguồn không còn trong kho đang hoạt động.');
-      if (accountLease && !await assertLeaseHeld(t, accountLease, now)) throw new Error('Phiên đọc đã hết hiệu lực.');
-      if (accountReservation && !await assertLeaseHeld(t, accountReservation, now)) throw new Error('Phiên quét hồ sơ đã hết hiệu lực.');
-      if (await activeKillSwitch(t, { sourceId: source.id, connector: source.connector }) ||
-        (accountTargetId && await activeKillSwitch(t, { targetId: accountTargetId, connector: 'fb-web' }))) {
-        throw new ConnectorError('SOURCE_UNREADABLE', 'Nguồn hoặc phiên đọc đã được tạm dừng.');
-      }
+      await checkWritable(t, now);
       const storeOnly = !!archive || archiveOnly === true;
       if (!await persistCommentScan(t, scanId, post.id, result, now, storeOnly) || storeOnly) return;
       const mappings = await t.sourceTargetMapping.findMany({ where: { sourceId: source.id, enabled: true }, select: { targetId: true } });
@@ -136,16 +147,29 @@ export async function persistCommentScan(t: Tx, scanId: string, sourcePostId: st
     detail: result.detail ?? null, updatedAt: now,
   } });
   if (!saved.count) return false;
-  for (const [position, { externalId, ...fields }] of result.comments.entries()) {
+  await storeCommentRows(t, sourcePostId, result.comments.map((comment, position) => ({ comment, position })), now, archiveOnly);
+  return true;
+}
+
+async function storeCommentRows(t: Tx, sourcePostId: string, rows: NonNullable<Parameters<ReadCommentProgress>[2]>, now: Date, archiveOnly: boolean) {
+  if (!rows.length) return;
+  const previous = new Map((await t.sourceComment.findMany({
+    where: { sourcePostId, externalId: { in: rows.map(({ comment }) => comment.externalId) } },
+    select: { externalId: true, postedAtExact: true, text: true },
+  })).map(row => [row.externalId, row]));
+  for (const { position, comment: { externalId, ...fields } } of rows) {
+    const old = previous.get(externalId);
     const values = {
-      text: removeAdvertisingLinks(fields.text), parentExternalId: fields.parentExternalId ?? null,
+      text: fields.text, parentExternalId: fields.parentExternalId ?? null,
       authorName: fields.authorName ?? null, permalink: fields.permalink ?? null, postedAt: fields.postedAt ?? null,
+      authorExternalId: fields.authorExternalId, authorProfileUrl: fields.authorProfileUrl, isPostAuthor: fields.isPostAuthor, postedAtExact: fields.postedAtExact,
       position, lastSeenAt: now,
     };
     await t.sourceComment.upsert({ where: { sourcePostId_externalId: { sourcePostId, externalId } },
       create: { ...values, externalId, sourcePostId, archiveOnly }, update: { ...values, ...(!archiveOnly && { archiveOnly: false }),
-        parentExternalId: fields.parentExternalId, permalink: fields.permalink,
+        parentExternalId: fields.parentExternalId, permalink: fields.permalink, authorName: fields.authorName,
+        text: values.text || old?.text || '', postedAt: old?.postedAtExact && !fields.postedAtExact ? undefined : fields.postedAt,
+        postedAtExact: old?.postedAtExact && !fields.postedAtExact ? undefined : fields.postedAtExact,
       } });
   }
-  return true;
 }

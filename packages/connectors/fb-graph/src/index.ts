@@ -194,7 +194,7 @@ export class FbGraphReadConnector implements ReadConnector {
 
   async readComments(source: SourceRef, post: { externalId: string },
     onProgress: (readCount: number, expectedCount?: number) => Promise<void>): Promise<ReadCommentsResult> {
-    type GraphComment = { id: string; message?: string; from?: { name?: string }; permalink_url?: string; created_time?: string; comment_count?: number };
+    type GraphComment = { id: string; message?: string; from?: { name?: string; id?: string }; permalink_url?: string; created_time?: string; comment_count?: number };
     type Edge = { data?: GraphComment[]; paging?: { next?: string; cursors?: { after?: string } } };
     const token = this.token(source.code);
     const signal = AbortSignal.timeout(70_000);
@@ -216,8 +216,12 @@ export class FbGraphReadConnector implements ReadConnector {
           for (const raw of page.data) {
             if (comments.has(raw.id)) continue;
             const postedAt = raw.created_time ? new Date(raw.created_time) : undefined;
+            const authorExternalId = raw.from?.id;
+            const owner = /^(\d+)_/.exec(post.externalId)?.[1];
+            const exact = postedAt && Number.isFinite(+postedAt);
             comments.set(raw.id, { externalId: raw.id, parentExternalId: parent, text: raw.message ?? '',
-              authorName: raw.from?.name, permalink: raw.permalink_url, postedAt: postedAt && Number.isFinite(+postedAt) ? postedAt : undefined });
+              authorName: raw.from?.name, authorExternalId, isPostAuthor: authorExternalId && owner ? authorExternalId === owner : undefined,
+              permalink: raw.permalink_url, postedAt: exact ? postedAt : undefined, postedAtExact: exact ? true : undefined });
             if (typeof raw.comment_count === 'number' && raw.comment_count > 0) edges.push({ node: raw.id, parent: raw.id });
           }
           await onProgress(comments.size);

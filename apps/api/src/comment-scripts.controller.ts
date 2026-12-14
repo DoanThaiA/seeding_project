@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { COMMENT_PREVIEW_KIND, CommentPostSnapshot } from '@seedingsys/contracts';
 import { activeKillSwitch, audit, json, lockCommentScript, Prisma, queueCommentScriptStep, tx, type Db, type Tx } from '@seedingsys/db';
 import { facebookScriptComment, facebookScriptPost, type Clock } from '@seedingsys/domain';
-import { Roles, type Principal } from './auth';
+import { AllowCustomerTools, Roles, type Principal } from './auth';
 import { CLOCK, DB } from './tokens';
 import { Actor, parse } from './util';
 
@@ -43,6 +43,7 @@ async function readInput(db: Tx, input: z.infer<typeof scriptInput>, previous?: 
 }
 
 @Controller('comment-scripts')
+@AllowCustomerTools('comment-scripts')
 export class CommentScriptsController {
   constructor(@Inject(DB) private readonly db: Db, @Inject(CLOCK) private readonly clock: Clock) {}
 
@@ -51,6 +52,17 @@ export class CommentScriptsController {
     return this.db.commentScript.findMany({ orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], select: {
       id: true, name: true, startedAt: true, steps: { select: { status: true } },
     } });
+  }
+
+  @Get('targets')
+  @Roles('operator')
+  async targets() {
+    const accounts = await this.db.targetAccount.findMany({
+      where: { enabled: true, connector: 'fb-web', profile: { isNot: null } },
+      orderBy: { code: 'asc' },
+      select: { id: true, code: true, name: true },
+    });
+    return accounts.map(account => ({ ...account, canComment: true }));
   }
 
   @Get(':id')

@@ -4,8 +4,9 @@ import { useMemo, useState } from 'react';
 import Link from 'next/link';
 import { ActionButton, bff, useSubmit } from '@/components/client';
 import { Badge } from '@/components/ui';
-import { fmtTime, reasonText } from '@/lib/format';
+import { fmtCommentTime, fmtTime, reasonText } from '@/lib/format';
 import { COMMENT_SENDABLE_STATUSES, SUCCESS, needsPublishChoice } from '@seedingsys/contracts';
+import { CommentRolesPanel } from './CommentRolesPanel';
 import type { Destination, PostDetail, Revision, SourceComment } from './types';
 import styles from './library.module.css';
 
@@ -155,6 +156,7 @@ function CommentDraft({ detail, comment, parent, target, canReview, canOperate }
   detail: PostDetail; comment: SourceComment; parent?: SourceComment; target: Destination; canReview: boolean; canOperate: boolean;
 }) {
   const replay = comment.replays.find(r => r.destinationId === target.target.id);
+  const managed = detail.rolePlans.some(plan => plan.destinationId === target.target.id);
   const parentReplay = parent?.replays.find(r => r.destinationId === target.target.id);
   const savedAuthor = replay?.authorTargetId ?? detail.authors.find(a => a.id === target.target.id)?.id ?? '';
   const savedText = replay?.text ?? comment.text;
@@ -171,15 +173,16 @@ function CommentDraft({ detail, comment, parent, target, canReview, canOperate }
   const parentOnItsWay = parentReplay?.status === 'QUEUED' || parentReplay?.status === 'SENDING';
   const destinationLink = comment.parentExternalId ? parentReplay?.permalink ?? (parentOnItsWay ? publication?.permalink : undefined) : publication?.permalink;
   const inFlight = replay?.status === 'QUEUED' || replay?.status === 'SENDING';
-  const canSend = !!replay && COMMENT_SENDABLE_STATUSES.includes(replay.status);
-  const canHandoff = !!replay && ['APPROVED', 'FAILED', 'UNKNOWN'].includes(replay.status);
+  const canSend = !!replay && (managed ? !!replay.rolePlanId && replay.status === 'FAILED' : COMMENT_SENDABLE_STATUSES.includes(replay.status));
+  const canHandoff = !!replay && (managed ? !!replay.rolePlanId && ['FAILED', 'UNKNOWN'].includes(replay.status)
+    : ['APPROVED', 'FAILED', 'UNKNOWN'].includes(replay.status));
   const canPost = !!destinationLink && !!publication?.directLink && SUCCESS.includes(publication.status);
   const privatePost = (target.variant?.audience ?? target.target.audience) === 'ONLY_ME' && replay?.authorTargetId !== target.target.id;
   const dirty = author !== replay?.authorTargetId || text.trim() !== replay?.text;
   if (replay?.status === 'POSTED') return <p><a href={replay.permalink ?? '#'} target="_blank" rel="noreferrer">Xem bình luận đã ghi nhận trên {target.target.code} ↗</a></p>;
   return (
     <div className={styles.commentEditor}>
-      {canReview && !inFlight && replay?.status !== 'UNKNOWN' && <>
+      {canReview && !managed && !inFlight && replay?.status !== 'UNKNOWN' && <>
         <label>Profile đăng bình luận
           <select value={author} onChange={e => setEdit({ savedAuthor, savedText, text, author: e.target.value })}>
             <option value="">Chọn profile</option>
@@ -212,7 +215,9 @@ function CommentDraft({ detail, comment, parent, target, canReview, canOperate }
         </div>
         <label>Liên kết bình luận vừa đăng<input value={link} type="url" onChange={e => setLink(e.target.value)} /></label>
         <button type="button" disabled={submit.pending || !link.trim()}
-          onClick={() => submit.run(() => bff('PATCH', path, { action: 'posted', permalink: link }), 'Đã ghi nhận đăng')}>Ghi nhận đã đăng</button>
+          onClick={() => submit.run(() => bff('PATCH', path, { action: 'posted', permalink: link }), 'Đã ghi nhận đăng')}>
+          {managed ? 'Ghi nhận và tiếp tục lịch' : 'Ghi nhận đã đăng'}
+        </button>
         {canOperate && replay.status === 'UNKNOWN' && <ActionButton method="PATCH" path={path} body={{ action: 'confirmed_absent' }}
           disabled={submit.pending} confirm="Bạn đã mở đúng bài và đối chiếu trên Facebook rằng bình luận chưa xuất hiện?">
           Xác nhận chưa đăng
@@ -236,6 +241,7 @@ export function PostWorkspace({ detail, requestedTarget, canReview, canOperate, 
   const [selectedComment, setSelectedComment] = useState<string>();
   const [visible, setVisible] = useState(40);
   const dest = destinations.find(d => d.target.code === targetCode) ?? destinations[0];
+  const managed = detail.rolePlans.some(plan => plan.destinationId === dest?.target.id);
   const lines = useMemo(() => orderComments(comments), [comments]);
   const byId = useMemo(() => new Map(comments.map(c => [c.externalId, c])), [comments]);
   const running = scan?.status === 'RUNNING' || scan?.status === 'QUEUED';
@@ -246,7 +252,7 @@ export function PostWorkspace({ detail, requestedTarget, canReview, canOperate, 
     if (replay?.status === 'POSTED') result.posted++;
     return result;
   }, { waiting: 0, posted: 0, sendable: 0 }) : null;
-  const canSendAll = !post.archivedAt && !!dest?.publication?.directLink && SUCCESS.includes(dest.publication.status) && !!totals?.sendable;
+  const canSendAll = !managed && !post.archivedAt && !!dest?.publication?.directLink && SUCCESS.includes(dest.publication.status) && !!totals?.sendable;
   const sendAll = useSubmit();
   return (
     <>
@@ -280,7 +286,8 @@ export function PostWorkspace({ detail, requestedTarget, canReview, canOperate, 
                     ? ` ${data.skipped.length} bình luận chưa thể gửi. ` + data.skipped.map(s => `"${s.text}" (${s.reason})`).join(' · ') : ''))}>
               {sendAll.pending ? 'Đang xếp hàng…' : `Đăng bình luận (${totals?.sendable})`}
             </button>}
-            {(canOperate || canReview) && detail.canScan && <ActionButton path={`library/posts/${post.id}/comments/scan`} disabled={running}>
+            {(canOperate || canReview) && detail.canScan && <ActionButton path={`library/posts/${post.id}/comments/scan`}
+              body={{ archiveOnly: true, ...(dest?.commentRoleEligible && { roleTargetId: dest.target.id }) }} disabled={running}>
               {scan ? 'Quét lại bình luận' : 'Quét bình luận'}
             </ActionButton>}
           </div>
@@ -294,6 +301,12 @@ export function PostWorkspace({ detail, requestedTarget, canReview, canOperate, 
           {running && <progress aria-label="Tiến độ quét bình luận" max={scan.expectedCount || undefined} value={scan.expectedCount ? Math.min(scan.readCount, scan.expectedCount) : undefined} />}
           {scan.detail && <small>{scan.detail}</small>}
         </div>}
+        {dest && !post.archivedAt && <CommentRolesPanel key={`${post.id}:${dest.target.id}`} postId={post.id} targetId={dest.target.id}
+          targetCode={dest.target.code} comments={comments} scanning={running} scanUpdatedAt={scan?.updatedAt}
+          canPrepare={dest.commentRoleEligible && (canOperate || canReview)}
+          canApprove={canOperate} managed={managed}
+          renderReconciliation={comment => <CommentDraft key={comment.id} detail={detail} comment={comment}
+            parent={comment.parentExternalId ? byId.get(comment.parentExternalId) : undefined} target={dest} canReview={canReview} canOperate={canOperate} />} />}
         {lines.length > 0 && <ol className={styles.commentList}>
           {lines.slice(0, visible).map(({ comment, depth, missingParent }) => {
             const replay = comment.replays.find(r => r.destinationId === dest?.target.id);
@@ -302,14 +315,18 @@ export function PostWorkspace({ detail, requestedTarget, canReview, canOperate, 
                 <header><strong>{comment.authorName || 'Bình luận gốc'}</strong>
                   {depth > 0 && <small>Cấp {depth + 1}</small>}
                   {missingParent && <small>Chưa có bình luận cha</small>}
-                  {comment.postedAt && <small>{fmtTime(comment.postedAt)}</small>}
+                  {comment.isPostAuthor && <small>Tác giả bài gốc</small>}
+                  {comment.postedAt && <small>{comment.postedAtExact !== true ? 'Khoảng ' : ''}{fmtCommentTime(comment.postedAt, comment.postedAtExact === true)}</small>}
+                  {replay?.scheduledAt && replay.status !== 'POSTED' && <small>Lịch · {fmtCommentTime(replay.scheduledAt)}</small>}
+                  {replay?.status === 'POSTED' && replay.rolePlanId && <small>Ghi nhận trên bài đích · {fmtCommentTime(replay.updatedAt)}</small>}
                   {replay && <Badge s={replay.status} text={REPLAY_LABEL[replay.status]} />}
                   {replay?.author && <small>{replay.author.code}</small>}
                 </header>
                 <p>{comment.text || 'Không có nội dung chữ đọc được'}</p>
                 <div className={styles.actions}>
                   {comment.permalink && <a href={comment.permalink} target="_blank" rel="noreferrer">Bình luận gốc ↗</a>}
-                  {dest && (canReview || canOperate) && <button type="button" className="sm" aria-expanded={selectedComment === comment.id}
+                  {dest && (canReview || canOperate) && (!managed || replay?.rolePlanId && ['FAILED', 'UNKNOWN', 'POSTED'].includes(replay.status)) &&
+                    <button type="button" className="sm" aria-expanded={selectedComment === comment.id}
                     onClick={() => setSelectedComment(selectedComment === comment.id ? undefined : comment.id)}>{selectedComment === comment.id ? 'Thu gọn' : 'Xử lý cho ' + dest.target.code}</button>}
                 </div>
                 {dest && selectedComment === comment.id && <CommentDraft key={`${dest.target.id}:${comment.id}`} detail={detail} comment={comment}

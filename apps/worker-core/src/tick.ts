@@ -6,6 +6,7 @@ import { requeueReviewedCopies } from './maintenance/requeue-reviewed-copies';
 import { settleDuplicates } from './maintenance/duplicates';
 import { settleStalledComments } from './maintenance/comments';
 import { dispatchAutomaticComments } from './maintenance/automatic-comments';
+import { dispatchCommentRolePlans } from './maintenance/comment-role-plans';
 import { resumeProfileSyncs } from './maintenance/profile-sync-publish';
 
 /**
@@ -16,6 +17,7 @@ export async function schedulerTick(ctx: CoreCtx) {
   const leases = await sweepExpiredLeases(ctx);
   const comments = await settleStalledComments(ctx);
   const automaticComments = await dispatchAutomaticComments(ctx);
+  const roleComments = await dispatchCommentRolePlans(ctx);
   const expired = await expireContent(ctx);
   const requeuedCaptions = await requeueReviewedCopies(ctx);
   const duplicates = await settleDuplicates(ctx);
@@ -24,5 +26,5 @@ export async function schedulerTick(ctx: CoreCtx) {
   const created = await ensureSlots(ctx);
   const late = await sweepLateDispatches(ctx);
   const slots = await dispatchDueSlots(ctx);
-  return { leases, comments, automaticComments, expired, requeuedCaptions, duplicates, polls, profileSyncs, created, late, slots };
+  return { leases, comments, automaticComments, roleComments, expired, requeuedCaptions, duplicates, polls, profileSyncs, created, late, slots };
 }

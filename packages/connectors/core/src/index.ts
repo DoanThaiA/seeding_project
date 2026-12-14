@@ -1,4 +1,5 @@
-import type { CommentPostSnapshot, ContentType, IncompleteFlag, PublishSnapshot } from '@seedingsys/contracts';
+import type { CommentPostSnapshot, ContentType, FriendCollectionProfile, FriendCollectionResult, GroupPostReceipt, GroupSearchResult,
+  IncompleteFlag, PublishSnapshot } from '@seedingsys/contracts';
 
 // ─────────────────────────── Errors ───────────────────────────
 
@@ -40,6 +41,7 @@ export interface SourceRef {
   externalRef: string;
   retryPermalinks?: string[];
   exactPermalinks?: string[];
+  verifiedProfileIds?: string[];
   history?: { cursor?: string; archive?: boolean };
   /** Maximum posts returned by a regular poll, including any re-reads. */
   maxPosts?: number;
@@ -85,8 +87,12 @@ export interface ReadComment {
   parentExternalId?: string;
   text: string;
   authorName?: string;
+  authorExternalId?: string;
+  authorProfileUrl?: string;
+  isPostAuthor?: boolean;
   permalink?: string;
   postedAt?: Date;
+  postedAtExact?: boolean;
 }
 
 export interface ReadCommentsResult {
@@ -95,6 +101,9 @@ export interface ReadCommentsResult {
   expectedCount?: number;
   detail?: string;
 }
+
+export type ReadCommentProgress = (count: number, expected?: number,
+  checkpoint?: ReadonlyArray<{ position: number; comment: ReadComment }>) => Promise<void>;
 
 export interface ProfileImage {
   photoId: string;
@@ -113,10 +122,15 @@ export interface ReadConnector {
     externalId: string; permalink?: string; aliases?: string[]; contentType?: ContentType; knownCommentIds?: string[];
     identity?: { text: string; mediaRefs: string[]; postedAt?: Date };
   },
-    onProgress: (readCount: number, expectedCount?: number) => Promise<void>): Promise<ReadCommentsResult>;
+    onProgress: ReadCommentProgress): Promise<ReadCommentsResult>;
   readProfileArtwork?(source: SourceRef): Promise<{ avatar: ProfileImage; cover: ProfileImage }>;
   readArchiveProfileArtwork?(source: SourceRef): Promise<Partial<Record<'avatar' | 'cover', ProfileImage>>>;
   readProfileDetails?(source: SourceRef): Promise<import('@seedingsys/contracts').ProfileDetailsSnapshot>;
+  collectFriendProfiles?(source: SourceRef, options: { profileLimit: number; deadline: number }, handlers: {
+    list: (count: number, status: FriendCollectionResult['listStatus']) => Promise<void>;
+    profile: (profile: FriendCollectionProfile) => Promise<void>;
+    check: () => Promise<void>;
+  }): Promise<void>;
   /** Fetch media bytes the organisation is permitted to store. */
   fetchMedia(media: { ref: string; sourceUrl?: string | null }): Promise<{ bytes: Buffer; mime: string }>;
 }
@@ -189,6 +203,8 @@ export interface PublishSession {
   }): Promise<{ photoId: string }>;
   sessionState(): Promise<'OK' | 'LOGGED_OUT' | 'CHECKPOINT'>;
   checkIdentity(expectedExternalId: string): Promise<{ ok: boolean; observed?: string }>;
+  findPublicGroups?(keyword: string): Promise<GroupSearchResult[]>;
+  postToGroup?(input: { group: URL; text: string }, beforeSubmit: () => Promise<void>): Promise<GroupPostReceipt>;
   postComment?(input: { post: URL; parentId?: string; text: string }, beforeSubmit: () => Promise<void>): Promise<{ externalId: string; permalink: string } | null>;
   resolveCommentPost?(share: URL): Promise<URL>;
   readCommentPost?(link: URL): Promise<CommentPostSnapshot>;

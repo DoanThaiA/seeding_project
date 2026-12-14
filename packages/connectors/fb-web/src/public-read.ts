@@ -1,6 +1,6 @@
 import { chromium, type Browser, type BrowserContext, type Page } from 'playwright-core';
-import { ConnectorError, isConnectorError, type ReadCommentsResult, type ReadConnector, type ReadMedia, type ReadPost, type ReadResult, type SourceRef } from '@seedingsys/connectors-core';
-import { FB_COMMENT_READ_MS, type IncompleteFlag, type ProfileDetailsSnapshot } from '@seedingsys/contracts';
+import { ConnectorError, isConnectorError, type ProfileImage, type ReadCommentProgress, type ReadCommentsResult, type ReadConnector, type ReadMedia, type ReadPost, type ReadResult, type SourceRef } from '@seedingsys/connectors-core';
+import { FB_COMMENT_MAX_READ_MS, FB_COMMENT_READ_MS, type IncompleteFlag, type ProfileDetailsSnapshot } from '@seedingsys/contracts';
 import { facebookSourceUrl, isAdvertisingLink, removeAdvertisingLinks, sha256 } from '@seedingsys/domain';
 import { fbTargetProfilePath, type FbWebOptions } from './config';
 import { CHECKPOINT_TEXT, sel, URLS } from './selectors';
@@ -8,6 +8,9 @@ import { parseViTime } from './vi-time';
 import { collectVisibleComments } from './comments';
 import { readArtworkHeader, readOwnedPhoto } from './profile-artwork';
 import { readProfileIntro, readProfileName, readProfileSections } from './profile-details';
+import { collectFriendLinks } from './friends';
+
+type ArtworkHeader = NonNullable<Awaited<ReturnType<typeof readArtworkHeader>>>;
 
 const MESSAGE = '[data-ad-preview="message"],[data-ad-comet-preview="message"],[data-ad-rendering-role="story_message"],[data-testid="post_message"]';
 const STAMP = 'a[aria-describedby],a[href^="#?"],a[href*="/posts/"],a[href*="story_fbid"],a[href*="/videos/"],a[href*="/reel/"],a[href*="/watch"]';
@@ -24,6 +27,7 @@ const MIME = /^(?:image\/(?:jpeg|png|gif|webp)|video\/mp4)$/;
 interface Card {
   id: string;
   authorUrl: string;
+  storyLinks: string[];
 }
 
 interface CardContent {
@@ -49,18 +53,21 @@ const EMPTY_CARD: CardContent = {
 };
 
 // Only a story's own caption and media are read. Nested articles include comments and shares.
-const FIND_CARDS = String.raw`(() => {
+const FIND_CARDS = String.raw`(exact => {
   const message = '${MESSAGE}';
   const article = 'article,[role="article"]';
   const heading = 'h2 a[href],h3 a[href],h4 a[href],[role="heading"] a[href]';
-  const root = document.querySelector('[role="main"],main') || document.body;
+  const dialogs = exact ? Array.from(document.querySelectorAll('[role="dialog"]')).filter(dialog =>
+    dialog.getClientRects().length && dialog.querySelector(heading) && dialog.querySelector(message + ',[role="article"],article')) : [];
+  const dialog = dialogs.length === 1 ? dialogs[0] : null;
+  const root = dialog || document.querySelector('[role="main"],main') || document.body;
   const cards = new Set();
   for (const card of root.querySelectorAll(article)) {
-    if (card.parentElement.closest(article) || card.closest('[role="dialog"]')) continue;
+    if (root.contains(card.parentElement.closest(article)) || (card.closest('[role="dialog"]') && !dialog)) continue;
     if (card.querySelector(heading)) cards.add(card);
   }
   for (const marker of root.querySelectorAll(message + ',[aria-label*="Actions for this post"],[aria-label*="Hành động đối với bài viết"]')) {
-    if (marker.closest(article + ',[role="dialog"]')) continue;
+    if (marker.closest(article) || (marker.closest('[role="dialog"]') && !dialog)) continue;
     let candidate = null;
     for (let box = marker.parentElement; box && box !== root && !box.matches('[role="feed"]'); box = box.parentElement) {
       if (Array.from(box.querySelectorAll(message)).filter(m => !m.parentElement.closest(message)).length > 1) break;
@@ -76,16 +83,19 @@ const FIND_CARDS = String.raw`(() => {
   }
   let next = Number(document.body.dataset.ssPublicNext || '0');
   const result = [];
-  for (const card of cards) {
+  const ordered = [...cards].sort((left, right) => left.compareDocumentPosition(right) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1);
+  for (const card of ordered) {
     if (!card.getClientRects().length) continue;
     const author = card.querySelector(heading);
     if (author.closest(article) && author.closest(article) !== card) continue;
     card.dataset.ssPublicCard ||= String(next++);
-    result.push({ id: card.dataset.ssPublicCard, authorUrl: author.href });
+    const storyLinks = Array.from(card.querySelectorAll('${STAMP}'))
+      .filter(link => !link.closest(article) || link.closest(article) === card).map(link => link.href);
+    result.push({ id: card.dataset.ssPublicCard, authorUrl: author.href, storyLinks });
   }
   document.body.dataset.ssPublicNext = String(next);
   return result;
-})()`;
+})`;
 
 const READ_CARD = String.raw`card => {
   const article = 'article,[role="article"]';
@@ -209,6 +219,9 @@ interface PostAttachment {
   caption?: string;
   ambiguous?: boolean;
   exactStory?: boolean;
+  ownerId?: string;
+  ownerUrl?: string;
+  hasAttachment?: boolean;
   singlePhotoId?: string;
   album?: { set: string; photos: Array<{ id: string; uri?: string }> };
 }
@@ -272,21 +285,29 @@ const POST_ATTACHMENT = String.raw`(expected => {
   const captions = new Set();
   const albums = new Map();
   const singlePhotos = new Set();
+  const ownerIds = new Set();
+  const ownerUrls = new Set();
+  let hasAttachment = false;
   let shared = false;
   for (const root of exactRoots[0] ?? roots.values().next().value) {
     const stories = [root, root.comet_sections.content.story];
+    const title = root.comet_sections.header?.story?.comet_sections?.title?.story;
+    const actor = root.actors?.[0] ?? stories[1].actors?.[0] ?? title?.actors?.[0];
+    if (actor?.id) ownerIds.add(String(actor.id));
+    if (typeof actor?.url === 'string') ownerUrls.add(actor.url);
     const message = root.comet_sections.content.story.comet_sections?.message?.story?.message?.text
       ?? root.comet_sections.content.story.message?.text;
     if (typeof message === 'string') captions.add(message);
     if (stories.some(story => story.attached_story)) shared = true;
     for (const story of stories) {
       const source = story.attached_story ?? story;
+      hasAttachment ||= !!source.attachments?.length;
       const original = source.url ?? source.permalink_url ?? source.wwwURL;
       if (story.attached_story && typeof original === 'string') originalLinks.add(original);
       for (const attachment of source.attachments ?? []) {
         const media = attachment.media ?? attachment.styles?.attachment?.media;
-        if (attachment.target?.__typename === 'Photo' && media?.__typename === 'Photo'
-          && /^\d+$/.test(String(media.id)) && String(attachment.target.id) === String(media.id)) {
+        if (media?.__typename === 'Photo' && /^\d+$/.test(String(media.id))
+          && (attachment.target?.id == null || String(attachment.target.id) === String(media.id))) {
           singlePhotos.add(String(media.id));
         }
         try {
@@ -332,6 +353,9 @@ const POST_ATTACHMENT = String.raw`(expected => {
     caption: captions.size === 1 ? captions.values().next().value : undefined,
     ambiguous: videos.size > 1,
     exactStory: exactRoots.length === 1,
+    ownerId: ownerIds.size === 1 ? [...ownerIds][0] : undefined,
+    ownerUrl: ownerUrls.size === 1 ? [...ownerUrls][0] : undefined,
+    hasAttachment,
     singlePhotoId: singlePhotos.size === 1 && albums.size === 0 ? singlePhotos.values().next().value : undefined,
     album: set && { set, photos: Array.from(photos, ([id, uri]) => ({ id, uri })) },
   };
@@ -443,11 +467,12 @@ export class FbPublicReadConnector implements ReadConnector {
       const accountIdentity = account ? await this.verifyReadAccount(page, account) : null;
       // Lịch sử cũng dừng ở giới hạn mỗi lượt quét của nguồn; không đặt giới hạn thì tối đa 150 bài một trang.
       const maxPosts = source.exactPermalinks ? undefined : source.maxPosts;
-      const limit = archive ? Infinity
+      const limit = archive ? 50
         : source.history ? Math.min(150, maxPosts ?? 150) : maxPosts ?? Math.min(100, Math.max(account ? 30 : 10, overlap));
-      const aliases = new Set([profileIdentity(profile)]);
+      const aliases = new Set([profileIdentity(profile), ...(source.verifiedProfileIds ?? [])]);
       const { posts: result, partial, complete } = source.exactPermalinks ? { posts: [], partial: false, complete: false }
-        : await this.readTimeline(page, profile, accountIdentity, account?.code, aliases, limit, deadline, !!source.history, archive);
+        : await this.readTimeline(page, profile, accountIdentity, account?.code, aliases, limit, deadline, !!source.history, archive,
+          archive ? source.history?.cursor : undefined);
       const timelineIncomplete = partial && (maxPosts === undefined || result.length < maxPosts);
       const reread = source.exactPermalinks ?? source.retryPermalinks ?? [];
       const foundIds = new Set(result.map(item => item.post.externalId));
@@ -455,24 +480,20 @@ export class FbPublicReadConnector implements ReadConnector {
         if (maxPosts !== undefined && result.length >= maxPosts) break;
         const link = postLink(permalink, this.base);
         if (!link || foundIds.has(link.id) || deadline - Date.now() < 4500) continue;
-        const exact = await this.readPermalink(page, link, aliases);
+        const exact = await this.readPermalink(page, link, aliases, archive && !!source.exactPermalinks);
         if (exact) { result.push(exact); foundIds.add(exact.post.externalId); }
       }
       const retries = new Set(reread.map(permalink => postLink(permalink, this.base)?.id));
       const priority = (post: ReadPost) => retries.has(post.externalId) ? 2
         : Number(post.incomplete.some(flag => flag !== 'TYPE_UNCERTAIN'));
-      const enrichment = result.map((found, index) => ({ found, index }))
-        .sort((a, b) => priority(b.found.post) - priority(a.found.post));
-      const posts = result.map(found => found.post);
-      for (let i = 0; i < enrichment.length; i += 2) {
-        await Promise.all(enrichment.slice(i, i + 2).map(async ({ found, index }) => {
-          posts[index] = await this.completeMedia(page, found.post, found.data, deadline);
-        }));
-      }
+      const posts = await this.enrichPosts(page, result, deadline, priority);
       const newest = posts.reduce((max, p) => Math.max(max, p.postedAt?.getTime() ?? 0), typeof watermark?.newest === 'number' ? watermark.newest : 0);
+      const historyComplete = archive && (source.exactPermalinks ? posts.length === source.exactPermalinks.length : complete);
+      const nextCursor = archive && !source.exactPermalinks && !complete ? result.at(-1)?.post.externalId : undefined;
       return { posts, nextWatermark: { newest }, incomplete: timelineIncomplete || Date.now() >= deadline ? ['PAGINATION_INCOMPLETE'] : [],
-        ...(source.history && { history: { complete: archive && complete,
-          detail: archive && complete ? undefined : maxPosts !== undefined && result.length >= maxPosts
+        ...(source.history && { history: { complete: historyComplete,
+          nextCursor: nextCursor !== source.history.cursor ? nextCursor : undefined,
+          detail: historyComplete ? undefined : maxPosts !== undefined && result.length >= maxPosts
             ? `Đã dừng ở ${result.length} bài theo giới hạn mỗi lượt quét của nguồn. Tăng giới hạn trong Quản trị luồng nếu muốn lấy thêm lịch sử.`
             : 'Đã lấy các bài trình duyệt đọc được. Facebook không xác nhận đã hiển thị hết lịch sử profile.' } }),
       };
@@ -486,8 +507,21 @@ export class FbPublicReadConnector implements ReadConnector {
     }
   }
 
+  private async enrichPosts(page: Page, result: Array<{ post: ReadPost; data: CardContent }>, deadline: number,
+    priority: (post: ReadPost) => number) {
+    const enrichment = result.map((found, index) => ({ found, index }))
+      .sort((a, b) => priority(b.found.post) - priority(a.found.post));
+    const posts = result.map(found => found.post);
+    for (let i = 0; i < enrichment.length && Date.now() < deadline; i += 2) {
+      await Promise.all(enrichment.slice(i, i + 2).map(async ({ found, index }) => {
+        posts[index] = await this.completeMedia(page, found.post, found.data, deadline);
+      }));
+    }
+    return posts;
+  }
+
   private async readTimeline(page: Page, profile: URL, accountIdentity: string | null, accountCode: string | undefined,
-    aliases: Set<string>, limit: number, deadline: number, history: boolean, archive: boolean) {
+    aliases: Set<string>, limit: number, deadline: number, history: boolean, archive: boolean, cursor?: string) {
     const response = await page.goto(new URL(profile.pathname + profile.search, this.base).href, {
       waitUntil: 'domcontentloaded', timeout: Math.min(this.opts.stepTimeoutMs * 2, 25_000),
     });
@@ -516,7 +550,7 @@ export class FbPublicReadConnector implements ReadConnector {
     if (accountIdentity && aliases.has(accountIdentity)) {
       throw new ConnectorError('SOURCE_UNREADABLE', 'Nguồn trùng với tài khoản đích. Chọn một trang nguồn khác để tránh đăng lặp.');
     }
-    return this.collect(page, aliases, limit, deadline, history, archive);
+    return this.collect(page, aliases, limit, deadline, history, archive, cursor);
   }
 
   private async verifyReadAccount(page: Page, account: NonNullable<SourceRef['readAccount']>) {
@@ -532,7 +566,7 @@ export class FbPublicReadConnector implements ReadConnector {
     return expected;
   }
 
-  async readProfileDetails(source: SourceRef) {
+  async readProfileDetails(source: SourceRef): Promise<ProfileDetailsSnapshot> {
     const profile = facebookSourceUrl(source.externalRef);
     const account = this.key === 'fb-session' ? source.readAccount : undefined;
     if (!profile || (this.key === 'fb-session' && !account)) {
@@ -540,13 +574,18 @@ export class FbPublicReadConnector implements ReadConnector {
     }
     return this.withProfilePage(account, async page => {
       const excluded = account ? await this.verifyReadAccount(page, account) : null;
-      return this.captureProfile(page, profile, account?.code, excluded);
+      const assertSession = () => account ? this.assertReadSession(page, account.code) : this.dismissOptionalLogin(page);
+      const { name, url, aliases, bio, intro } = await this.captureProfileIntro(page, profile, assertSession, excluded);
+      const canonical = new URL(url.pathname + url.search, this.base);
+      const sections = await readProfileSections(page, canonical, aliases, assertSession);
+      return { name, url: url.href, facebookId: [...aliases].find(id => /^\d+$/.test(id)),
+        bio, intro, sections, capturedAt: new Date().toISOString() };
     });
   }
 
-  private async withProfilePage<T>(account: SourceRef['readAccount'], read: (page: Page) => Promise<T>) {
+  private async withProfilePage<T>(account: SourceRef['readAccount'], read: (page: Page) => Promise<T>, timeMs = 165_000) {
     const launch = { headless: true, channel: this.opts.channel, executablePath: this.opts.executablePath, timeout: 15_000 };
-    const locale = { locale: 'vi-VN', timezoneId: 'Asia/Ho_Chi_Minh' };
+    const locale = { locale: 'vi-VN', timezoneId: 'Asia/Ho_Chi_Minh', viewport: { width: 1280, height: 900 } };
     const browser = account ? undefined : await chromium.launch(launch);
     let context: BrowserContext | undefined;
     let closing: Promise<void> | undefined;
@@ -556,7 +595,7 @@ export class FbPublicReadConnector implements ReadConnector {
       context = account
         ? await chromium.launchPersistentContext(fbTargetProfilePath(this.opts.profilesRoot, account), { ...launch, ...locale })
         : await browser!.newContext(locale);
-      timer = setTimeout(() => { void close(); }, 165_000);
+      timer = setTimeout(() => { void close(); }, timeMs);
       const page = await context.newPage();
       page.setDefaultTimeout(3000);
       return await read(page);
@@ -566,10 +605,10 @@ export class FbPublicReadConnector implements ReadConnector {
     }
   }
 
-  private async captureProfile(page: Page, profile: URL, accountCode?: string, excluded?: string | null): Promise<ProfileDetailsSnapshot> {
-    const assertSession = () => accountCode ? this.assertReadSession(page, accountCode) : this.dismissOptionalLogin(page);
+  private async captureProfileIntro(page: Page, profile: URL, assertSession: () => Promise<void>, excluded?: string | null) {
     const response = await page.goto(new URL(profile.pathname + profile.search, this.base).href,
       { waitUntil: 'domcontentloaded', timeout: 15_000 });
+    if (response?.status() === 429) throw new ConnectorError('RATE_LIMITED', 'Facebook đang giới hạn truy cập hồ sơ.');
     await assertSession();
     const observedUrl = new URL(page.url());
     const observed = this.profileAt(observedUrl.href);
@@ -594,10 +633,43 @@ export class FbPublicReadConnector implements ReadConnector {
       if (excluded && aliases.has(excluded)) throw new ConnectorError('SOURCE_UNREADABLE', 'Nguồn trùng với tài khoản đích.');
     }
     const { bio, intro } = await readProfileIntro(page);
-    const canonical = new URL(observed.pathname + observed.search, this.base);
-    const sections = await readProfileSections(page, canonical, aliases, assertSession);
-    return { name, url: observed.href, facebookId: [...aliases].find(id => /^\d+$/.test(id)),
-      bio: bio && bio.length <= 2000 ? bio : undefined, intro, sections, capturedAt: new Date().toISOString() };
+    return { name, url: observed, aliases, bio: bio && bio.length <= 2000 ? bio : undefined, intro };
+  }
+
+  async collectFriendProfiles(source: SourceRef, options: Parameters<NonNullable<ReadConnector['collectFriendProfiles']>>[1],
+    handlers: Parameters<NonNullable<ReadConnector['collectFriendProfiles']>>[2]) {
+    const root = facebookSourceUrl(source.externalRef);
+    const account = source.readAccount;
+    if (!root || !account || this.key !== 'fb-session') {
+      throw new ConnectorError('SOURCE_UNREADABLE', 'Cần liên kết Facebook và phiên B đã đăng nhập.');
+    }
+    return this.withProfilePage(account, async page => {
+      await this.verifyReadAccount(page, account);
+      const assertSession = () => this.assertReadSession(page, account.code);
+      const list = await collectFriendLinks(page, this.base.href, root, options.profileLimit, assertSession, handlers.check);
+      await handlers.list(list.friends.length, list.status);
+      const identities = new Set<string>();
+      for (const friend of list.friends) {
+        if (Date.now() >= options.deadline) break;
+        await handlers.check();
+        const profile = facebookSourceUrl(friend.url)!;
+        const captured = await this.captureProfileIntro(page, profile, assertSession).catch(error => {
+          if (isConnectorError(error) && ['SESSION_LOGGED_OUT', 'CHECKPOINT', 'WRONG_IDENTITY', 'RATE_LIMITED'].includes(error.kind)) throw error;
+          return undefined;
+        });
+        const identity = [...(captured?.aliases ?? [])].find(id => /^\d+$/.test(id)) ?? profileIdentity(captured?.url ?? profile);
+        if (identities.has(identity)) continue;
+        identities.add(identity);
+        if (!captured) {
+          await handlers.profile(friend);
+          continue;
+        }
+        const { name, url, aliases, bio, intro } = captured;
+        const canonical = new URL(url.pathname + url.search, this.base);
+        const sections = await readProfileSections(page, canonical, aliases, assertSession, { check: handlers.check, omitUnlisted: true });
+        await handlers.profile({ name, url: friend.url, details: { bio, intro, sections } });
+      }
+    }, Math.max(1, options.deadline - Date.now()));
   }
 
   async readProfileArtwork(source: SourceRef) {
@@ -643,40 +715,7 @@ export class FbPublicReadConnector implements ReadConnector {
       if (!header || (observedId !== expected && observedId !== header.owner) || accountIdentity === header.owner) {
         throw new ConnectorError('SOURCE_UNREADABLE', 'Không xác nhận được đúng ảnh từ đầu trang nguồn.');
       }
-      const read = async (id: string | null) => {
-        if (!id) return;
-        const photo = await context!.newPage();
-        try {
-          const url = new URL('/photo/', this.base);
-          url.searchParams.set('fbid', id);
-          const response = await photo.goto(url.href, { waitUntil: 'domcontentloaded', timeout: 15_000 });
-          const observed = new URL(photo.url());
-          if (!response?.ok() || observed.origin !== this.base.origin || photoId(observed) !== id) {
-            throw new ConnectorError('SOURCE_UNREADABLE', 'Không mở được đúng ảnh đã xác định trên trang nguồn.');
-          }
-          const image = await readOwnedPhoto(photo, id, header.owner);
-          if (!image) throw new ConnectorError('SOURCE_UNREADABLE', 'Facebook chưa xác nhận ảnh gốc thuộc đúng trang nguồn.');
-          const media = await this.fetchMedia({ ref: 'fb-public:' + id + ':image:profile', sourceUrl: image.url });
-          return { ...media, photoId: id, width: image.width, height: image.height };
-        } finally {
-          await photo.close().catch(() => undefined);
-        }
-      };
-      if (requireBoth) {
-        const [avatar, cover] = await Promise.all([read(header.avatar), read(header.cover)]);
-        return { avatar, cover };
-      }
-      const readAvatar = async () => {
-        const original = await read(header.avatar).catch(() => undefined);
-        if (original || !header.displayedAvatar) return original;
-        const { url, width, height } = header.displayedAvatar;
-        const photoId = 'profile-avatar:' + header.owner;
-        const media = await this.fetchMedia({ ref: 'fb-public:' + photoId + ':image:profile', sourceUrl: url });
-        return { ...media, photoId, width, height };
-      };
-      const [avatar, cover] = await Promise.allSettled([readAvatar(), read(header.cover)]);
-      return { avatar: avatar.status === 'fulfilled' ? avatar.value : undefined,
-        cover: cover.status === 'fulfilled' ? cover.value : undefined };
+      return await this.readArtwork(context, header, requireBoth);
     } finally {
       clearTimeout(timer);
       if (browser) await browser.close().catch(() => undefined);
@@ -684,8 +723,45 @@ export class FbPublicReadConnector implements ReadConnector {
     }
   }
 
+  private async readArtwork(context: BrowserContext, header: ArtworkHeader, requireBoth: boolean) {
+    const read = async (id: string | null) => {
+      if (!id) return;
+      const photo = await context.newPage();
+      try {
+        const url = new URL('/photo/', this.base);
+        url.searchParams.set('fbid', id);
+        const response = await photo.goto(url.href, { waitUntil: 'domcontentloaded', timeout: 15_000 });
+        const observed = new URL(photo.url());
+        if (!response?.ok() || observed.origin !== this.base.origin || photoId(observed) !== id) {
+          throw new ConnectorError('SOURCE_UNREADABLE', 'Không mở được đúng ảnh đã xác định trên trang nguồn.');
+        }
+        const image = await readOwnedPhoto(photo, id, header.owner);
+        if (!image) throw new ConnectorError('SOURCE_UNREADABLE', 'Facebook chưa xác nhận ảnh gốc thuộc đúng trang nguồn.');
+        const media = await this.fetchMedia({ ref: 'fb-public:' + id + ':image:profile', sourceUrl: image.url });
+        return { ...media, photoId: id, width: image.width, height: image.height };
+      } finally {
+        await photo.close().catch(() => undefined);
+      }
+    };
+    if (requireBoth) {
+      const [avatar, cover] = await Promise.all([read(header.avatar), read(header.cover)]);
+      return { avatar, cover };
+    }
+    const readAvatar = async () => {
+      const original = await read(header.avatar).catch(() => undefined);
+      if (original || !header.displayedAvatar) return original;
+      const { url, width, height } = header.displayedAvatar;
+      const photoId = 'profile-avatar:' + header.owner;
+      const media = await this.fetchMedia({ ref: 'fb-public:' + photoId + ':image:profile', sourceUrl: url });
+      return { ...media, photoId, width, height };
+    };
+    const [avatar, cover] = await Promise.allSettled([readAvatar(), read(header.cover)]);
+    return { avatar: avatar.status === 'fulfilled' ? avatar.value : undefined,
+      cover: cover.status === 'fulfilled' ? cover.value : undefined };
+  }
+
   async readComments(source: SourceRef, post: Parameters<NonNullable<ReadConnector['readComments']>>[1],
-    onProgress: (readCount: number, expectedCount?: number) => Promise<void>): Promise<ReadCommentsResult> {
+    onProgress: ReadCommentProgress): Promise<ReadCommentsResult> {
     const link = post.permalink && postLink(post.permalink, this.base);
     if (!link || (link.id !== post.externalId && !post.aliases?.includes(link.id))) {
       throw new ConnectorError('SOURCE_UNREADABLE', 'Cần liên kết chính xác của bài nguồn để quét bình luận.');
@@ -713,8 +789,15 @@ export class FbPublicReadConnector implements ReadConnector {
       }
       const mediaPost = post.contentType === 'VIDEO' || post.contentType === 'REEL'
         || /\/(?:reel|videos)\/[^/]+\/?$|\/watch\/?$/.test(url.pathname);
-      return await collectVisibleComments(page, link.id, Date.now() + FB_COMMENT_READ_MS, onProgress,
-        [post.externalId, ...(post.aliases ?? [])], { mediaPost, knownCommentIds: post.knownCommentIds, identity: post.identity });
+      const now = Date.now();
+      return await collectVisibleComments(page, link.id, now + FB_COMMENT_READ_MS, onProgress,
+        [post.externalId, ...(post.aliases ?? [])], { mediaPost, knownCommentIds: post.knownCommentIds, identity: post.identity,
+          maxDeadline: now + FB_COMMENT_MAX_READ_MS });
+    } catch (error) {
+      if (!isConnectorError(error) && error instanceof Error && /net::err_|page\.goto: timeout|target page, context or browser has been closed/i.test(error.message)) {
+        throw new ConnectorError('TRANSIENT', 'Kết nối Facebook gián đoạn khi đọc bình luận.');
+      }
+      throw error;
     } finally {
       if (browser) await browser.close();
       else await context?.close();
@@ -733,7 +816,7 @@ export class FbPublicReadConnector implements ReadConnector {
     }
   }
 
-  private async readPermalink(feed: Page, link: { id: string; url: string }, aliases: Set<string>): Promise<{ post: ReadPost; data: CardContent } | null> {
+  private async readPermalink(feed: Page, link: { id: string; url: string }, aliases: Set<string>, requireOwner = false): Promise<{ post: ReadPost; data: CardContent } | null> {
     const page = await feed.context().newPage().catch(() => null);
     if (!page) return null;
     page.setDefaultTimeout(1300);
@@ -743,17 +826,38 @@ export class FbPublicReadConnector implements ReadConnector {
       if (!loaded?.ok() || postLink(page.url(), this.base)?.id !== link.id) return null;
       const article = 'article,[role="article"]';
       await page.locator(article).first().waitFor({ timeout: 1400 }).catch(() => undefined);
-      const [card] = await page.evaluate<Card[]>(FIND_CARDS);
+      const cards = await page.evaluate<Card[]>(FIND_CARDS + '(true)');
+      const verified = cards.filter(candidate => {
+        const author = this.profileAt(candidate.authorUrl);
+        return author && aliases.has(profileIdentity(author));
+      });
+      const matching = verified.filter(candidate => candidate.storyLinks.some(href => postLink(href, this.base)?.id === link.id));
+      const card = matching.length === 1 ? matching[0] : (verified.length === 1 ? verified[0] : undefined);
       if (card) {
-        const author = this.profileAt(card.authorUrl);
-        if (author && aliases.has(profileIdentity(author))) {
-          const found = await this.readCard(page, card.id, link);
-          if (found?.post.externalId === link.id) return found;
-        }
+        const found = await this.readCard(page, card.id, link);
+        if (found?.post.externalId === link.id) return found;
       }
       const attachment = await page.evaluate<PostAttachment | null>('(' + POST_ATTACHMENT + ')(' + JSON.stringify(link.id) + ')');
-      const recoveredPhotos = attachment && await this.recoverStoryPhotos(page, attachment, link.id);
-      if (recoveredPhotos) {
+      if (requireOwner) {
+        const owner = attachment?.ownerUrl && this.profileAt(attachment.ownerUrl);
+        if (!attachment || attachment.ambiguous ||
+          !((attachment.ownerId && aliases.has(attachment.ownerId)) || (owner && aliases.has(profileIdentity(owner))))) return null;
+      }
+      let recoveredPhotos = attachment && await this.recoverStoryPhotos(page,
+        requireOwner ? { ...attachment, exactStory: true } : attachment, link.id);
+      if (!recoveredPhotos && requireOwner && attachment?.singlePhotoId && attachment.ownerId && !attachment.shared) {
+        const photo = new URL('/photo/', this.base);
+        photo.searchParams.set('fbid', attachment.singlePhotoId);
+        const response = await page.goto(photo.href, { waitUntil: 'domcontentloaded', timeout: 8500 }).catch(() => null);
+        const observed = new URL(page.url());
+        if (response?.ok() && observed.origin === this.base.origin && photoId(observed) === attachment.singlePhotoId) {
+          const image = await readOwnedPhoto(page, attachment.singlePhotoId, attachment.ownerId);
+          const media = image && this.mediaUrl(image.url);
+          if (media) recoveredPhotos = [{ kind: 'image', ref: 'fb-public:' + link.id + ':image:' + attachment.singlePhotoId,
+            sourceUrl: media.href }];
+        }
+      }
+      if (attachment && recoveredPhotos) {
         return { data: EMPTY_CARD, post: {
           externalId: link.id, permalink: link.url, text: removeAdvertisingLinks(attachment.caption ?? ''),
           contentType: recoveredPhotos.length === 1 ? 'SINGLE_PHOTO' : 'MULTI_PHOTO',
@@ -782,6 +886,12 @@ export class FbPublicReadConnector implements ReadConnector {
           identityConfidence: 'HIGH', isPinned: false, isShared: attachment.shared, raw: { reader: this.key },
         } };
       }
+      if (requireOwner && attachment?.caption !== undefined) {
+        return { data: EMPTY_CARD, post: { externalId: link.id, permalink: link.url, text: removeAdvertisingLinks(attachment.caption),
+          contentType: attachment.hasAttachment ? 'UNSUPPORTED' : 'TEXT', media: [],
+          incomplete: attachment.hasAttachment ? ['TYPE_UNCERTAIN', 'MEDIA_UNAVAILABLE'] : [],
+          identityConfidence: 'HIGH', isPinned: false, isShared: attachment.shared, raw: { reader: this.key } } };
+      }
       return null;
     } catch {
       return null;
@@ -805,7 +915,7 @@ export class FbPublicReadConnector implements ReadConnector {
     if (await close.isVisible()) await close.click({ timeout: 900 }).catch(() => undefined);
   }
 
-  private async collect(page: Page, aliases: Set<string>, max: number, deadline: number, history: boolean, archive: boolean) {
+  private async collect(page: Page, aliases: Set<string>, max: number, deadline: number, history: boolean, archive: boolean, cursor?: string) {
     const posts = new Map<string, { post: ReadPost; data: CardContent }>();
     const settled = new Set<string>();
     const failedReads = new Map<string, number>();
@@ -813,8 +923,9 @@ export class FbPublicReadConnector implements ReadConnector {
     let scroll = '';
     let blockedMidScan = false;
     let endReached = false;
+    let pastCursor = !cursor;
     const idleLimit = archive ? 8 : 4;
-    const scanUntil = Math.min(deadline, Date.now() + (archive ? 95_000 : history ? 48_000 : 38_000));
+    const scanUntil = Math.min(deadline, Date.now() + (archive ? 135_000 : history ? 48_000 : 38_000));
     for (let step = 0; step < (archive ? Infinity : history ? 64 : 34) && idle < idleLimit && posts.size < max && Date.now() < scanUntil; step++) {
       await this.dismissOptionalLogin(page);
       const blocked = page.getByRole('dialog').filter({ hasText: LOGIN_WALL }).first();
@@ -825,14 +936,14 @@ export class FbPublicReadConnector implements ReadConnector {
         }
         throw new ConnectorError('SOURCE_UNREADABLE', 'Facebook yêu cầu đăng nhập hoặc trang nguồn không khả dụng cho khách.');
       }
-      const cards = await page.evaluate<Card[]>(FIND_CARDS);
+      const cards = await page.evaluate<Card[]>(FIND_CARDS + '(false)');
       if (!cards.length) {
         const body = await page.locator('body').innerText();
         if (LOGIN_WALL.test(body)) {
           if (posts.size) { blockedMidScan = true; break; }
           throw new ConnectorError('SOURCE_UNREADABLE', 'Facebook yêu cầu đăng nhập hoặc trang nguồn không khả dụng cho khách.');
         }
-        if (!posts.size && NO_POSTS.test(body)) return { posts: [], partial: false, complete: true };
+        if (pastCursor && !posts.size && NO_POSTS.test(body)) return { posts: [], partial: false, complete: true };
       }
       const before = settled.size;
       const anchor = await page.evaluate(() => document.scrollingElement?.scrollTop ?? 0);
@@ -840,12 +951,25 @@ export class FbPublicReadConnector implements ReadConnector {
         if (settled.has(card.id) || (failedReads.get(card.id) ?? 0) >= 2 || posts.size >= max || Date.now() >= scanUntil) continue;
         const author = this.profileAt(card.authorUrl);
         if (!author || !aliases.has(profileIdentity(author))) continue;
+        if (!pastCursor) {
+          const links = card.storyLinks.flatMap(link => postLink(link, this.base) ?? []);
+          const matched = links.some(link => link.id === cursor);
+          if (matched || links.some(link => this.isStoryLink(link.url))) {
+            settled.add(card.id);
+            pastCursor = matched;
+            continue;
+          }
+        }
         const found = await this.readCard(page, card.id, undefined, aliases);
         if (!found) {
           failedReads.set(card.id, (failedReads.get(card.id) ?? 0) + 1);
           continue;
         }
         settled.add(card.id);
+        if (!pastCursor) {
+          pastCursor = found.post.externalId === cursor;
+          continue;
+        }
         const prior = posts.get(found.post.externalId);
         if (!prior || prior.post.incomplete.length > found.post.incomplete.length) posts.set(found.post.externalId, found);
       }
@@ -858,7 +982,7 @@ export class FbPublicReadConnector implements ReadConnector {
       }, anchor);
       idle = position.atEnd && settled.size === before && position.key === scroll ? idle + 1 : 0;
       scroll = position.key;
-      if (archive && position.atEnd && await page.getByText(END_OF_POSTS).filter({ visible: true }).count()) {
+      if (archive && posts.size < max && position.atEnd && await page.getByText(END_OF_POSTS).filter({ visible: true }).count()) {
         endReached = true;
         break;
       }
@@ -870,7 +994,8 @@ export class FbPublicReadConnector implements ReadConnector {
         await page.waitForTimeout(archive && position.atEnd ? 900 : 550);
       }
     }
-    if (!posts.size) throw new ConnectorError('SOURCE_UNREADABLE', this.key === 'fb-session'
+    if (!pastCursor) throw new ConnectorError('TRANSIENT', 'Chưa tìm lại được bài đánh dấu điểm tiếp tục trên hồ sơ Facebook.');
+    if (!posts.size && !cursor) throw new ConnectorError('SOURCE_UNREADABLE', this.key === 'fb-session'
       ? 'Facebook chưa hiển thị bài nào của nguồn cho phiên tài khoản đích.'
       : 'Facebook chưa hiển thị bài có thể đọc của nguồn ở chế độ khách.');
     const complete = endReached && [...failedReads.keys()].every(id => settled.has(id)) && Date.now() < scanUntil;
@@ -1171,7 +1296,6 @@ export class FbPublicReadConnector implements ReadConnector {
     const visible = new Set(urls.map(photoId));
     if (visible.has(null)) return null;
     const count = visible.size + card.overflow;
-    if (count > 50) return null;
     first.searchParams.set('set', set);
     const open = (url: URL) => page.goto(new URL(url.pathname + url.search, this.base).href, {
       waitUntil: 'domcontentloaded', timeout: Math.max(1, Math.min(10_000, until - Date.now())),
@@ -1182,15 +1306,14 @@ export class FbPublicReadConnector implements ReadConnector {
     const photos = new Map<string, ReadMedia>();
     const loaded = new Set<string>();
     const complete = () => [...visible].every(id => id !== null && photos.has(id));
-    for (let i = 0; i <= 50 && Date.now() < until; i++) {
+    while (Date.now() < until) {
       await this.dismissOptionalLogin(page);
       const current = new URL(page.url());
       const id = photoId(current);
-      if (!postLinkHost(current, this.base) || current.searchParams.get('set') !== set || !id || (i === 0 && id !== firstId)) return null;
+      if (!postLinkHost(current, this.base) || current.searchParams.get('set') !== set || !id || (!photos.size && id !== firstId)) return null;
       // The photo viewer can wrap before the feed's “+N” estimate. Only a
       // complete round trip in this exact album can replace that estimate.
       if (photos.has(id)) return id === firstId && complete() && photos.size > visible.size ? [...photos.values()] : null;
-      if (photos.size >= 50) return null;
       const item = await page.evaluate<{ uri: string; next?: string | null } | null>(
         '(' + GALLERY_ITEM + ')(' + JSON.stringify({ id, set }) + ')',
       );

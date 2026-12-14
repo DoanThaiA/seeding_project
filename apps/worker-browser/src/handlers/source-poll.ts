@@ -1,5 +1,5 @@
 import { ConnectorError, isConnectorError, type ReadPost, type ReadResult, type SourceRef } from '@seedingsys/connectors-core';
-import { COMMENT_READERS, Q, SOURCE_POLL_BUSY_RETRIES, type JobPayload } from '@seedingsys/contracts';
+import { COMMENT_READERS, ProfileDetailsSnapshot, Q, SOURCE_POLL_BUSY_RETRIES, type JobPayload } from '@seedingsys/contracts';
 import { acquireLease, activeKillSwitch, assertLeaseHeld, enqueue, ingestPost, profileScanBlocksPoll,
   releaseLease, sourceResource, tx, type Lease } from '@seedingsys/db';
 import { RetryLaterError, isFacebookTimelineReader, sha256, sourceScheduleOpen } from '@seedingsys/domain';
@@ -24,7 +24,7 @@ export function uniqueReads(posts: ReadPost[]): ReadPost[] {
  * source error — never as "no new posts".
  */
 export async function handleSourcePoll(ctx: BrowserCtx, p: JobPayload<typeof Q.SourcePoll> & {
-  history?: { targetId: string; cursor?: string }; profileScanId?: string; profileReadTargetId?: string;
+  history?: { targetId: string; cursor?: string }; profileScanId?: string; profileReadTargetId?: string; profileScanCursor?: string;
 }, retryCount?: number): Promise<{
   outcome: string; counts?: Record<string, number>; history?: ReadResult['history']; error?: string;
 }> {
@@ -70,7 +70,7 @@ export async function handleSourcePoll(ctx: BrowserCtx, p: JobPayload<typeof Q.S
     }
     const archive = p.profileScanId ? await ctx.db.sourceProfileScan.findFirst({ where: {
       id: p.profileScanId, sourceId: source.id, sourceRef: source.externalRef, connector: source.connector,
-      resetGeneration: source.resetGeneration, phase: 'POSTS',
+      resetGeneration: source.resetGeneration, phase: 'POSTS', historyCursor: p.profileScanCursor ?? null,
     } }) : null;
     if (p.profileScanId && !archive) return { outcome: 'OBSOLETE' };
     const history = !!(p.history || archive);
@@ -93,6 +93,7 @@ export async function handleSourcePoll(ctx: BrowserCtx, p: JobPayload<typeof Q.S
     let result;
     try {
       const reader = ctx.registry.reader(source.connector);
+      const profileId = archive?.postUrl ? ProfileDetailsSnapshot.safeParse(archive.snapshot).data?.facebookId : undefined;
       let readAccount: SourceRef['readAccount'];
       if (source.connector === 'fb-session') {
         const claimed = await claimSourceReadAccount(ctx, source.id, 'source-poll', ctx.leaseTtlMs.POLL,
@@ -112,13 +113,16 @@ export async function handleSourcePoll(ctx: BrowserCtx, p: JobPayload<typeof Q.S
         LIMIT ${p.collectComments ? 16 : 5}` : [];
       const reading = reader.readSince(
         { id: source.id, code: source.code, externalRef: source.externalRef, retryPermalinks: retry.map(item => item.permalink), readAccount,
+          exactPermalinks: archive?.postUrl ? [archive.postUrl] : undefined,
+          verifiedProfileIds: profileId ? [profileId] : undefined,
           maxPosts: archive ? undefined : source.pollPostLimit ?? undefined,
-          ...(history && { history: { cursor: p.history?.cursor, archive: !!archive } }) },
+          ...(history && { history: { cursor: archive?.historyCursor ?? p.history?.cursor, archive: !!archive } }) },
         history ? null : source.watermark as Record<string, unknown> | null, source.overlapCount,
       );
       // The session reader closes its browser at its own deadline. Await that cleanup before releasing B's lock.
       result = isFacebookTimelineReader(source.connector) || ['fb-web', 'fb-graph'].includes(source.connector)
         ? await reading : await withTimeout(reading, ctx.timeouts.stepMs, 'read');
+      if (archive?.postUrl && !result.posts.length) throw new ConnectorError('SOURCE_UNREADABLE', 'Chưa xác minh được bài Facebook thuộc hồ sơ nguồn này.');
       if (!history && source.pollPostLimit !== null && uniqueReads(result.posts).length > source.pollPostLimit) {
         throw new ConnectorError('TRANSIENT', 'Kết nối nguồn đọc quá số bài đã cấu hình. Giữ nguyên mốc quét.');
       }
@@ -175,10 +179,12 @@ export async function handleSourcePoll(ctx: BrowserCtx, p: JobPayload<typeof Q.S
           },
         });
         if (!updated.count) return 'FENCED';
+        const nextCursor = result.history?.nextCursor;
         if (archive) {
           const changed = await t.sourceProfileScan.updateMany({
-            where: { id: archive.id, phase: 'POSTS' },
-            data: { phase: 'COLLECTING', historyComplete: result.history?.complete === true,
+            where: { id: archive.id, phase: 'POSTS', historyCursor: archive.historyCursor },
+            data: { phase: nextCursor ? 'POSTS' : 'COLLECTING', historyCursor: nextCursor ?? archive.historyCursor,
+              historyComplete: result.history?.complete === true,
               historyIssue: result.history?.detail ?? null, updatedAt: now },
           });
           if (!changed.count) return 'OBSOLETE';
@@ -195,7 +201,8 @@ export async function handleSourcePoll(ctx: BrowserCtx, p: JobPayload<typeof Q.S
           const seen = await t.$queryRaw<Array<{ id: string }>>`
             SELECT sp.id FROM source_posts sp WHERE sp.source_id=${source.id}::uuid
               AND sp.reset_generation=${archive.resetGeneration} AND sp.archived_at IS NULL
-              AND (sp.external_id=ANY(${readIds}::text[]) OR EXISTS (SELECT 1 FROM source_post_aliases a
+            AND NOT EXISTS (SELECT 1 FROM comment_scans c WHERE c.source_profile_scan_id=${archive.id}::uuid AND c.source_post_id=sp.id)
+            AND (sp.external_id=ANY(${readIds}::text[]) OR EXISTS (SELECT 1 FROM source_post_aliases a
                 WHERE a.source_post_id=sp.id AND a.external_id=ANY(${readIds}::text[])))
             ORDER BY coalesce(sp.posted_at,sp.first_seen_at) DESC, sp.id`;
           for (const { id } of seen) {
@@ -204,6 +211,9 @@ export async function handleSourcePoll(ctx: BrowserCtx, p: JobPayload<typeof Q.S
             } });
             await enqueue(t, Q.CommentScan, { scanId: scan.id, readTargetId, manual: true });
           }
+          if (nextCursor) await enqueue(t, Q.SourceProfileScan, {
+            scanId: archive.id, phase: 'POSTS', readTargetId, cursor: nextCursor,
+          }, { singletonKey: archive.id + ':' + nextCursor });
         }
         const collectComments = !history && COMMENT_READERS.includes(source.connector)
           && (await t.source.findUnique({ where: { id: source.id }, select: { collectComments: true } }))?.collectComments;

@@ -16,6 +16,7 @@ import { DEFAULT_BROWSER_SETTINGS, handleAgentRecover, handlePublish, handleReco
 import { handleCommentScan } from './handlers/comment-scan';
 import { handleCommentPublish } from './handlers/comment-publish';
 import { handleTargetBrowser } from './handlers/target-browser';
+import { handleGroupPost } from './handlers/group-post';
 import { handleCommentScriptStep } from './handlers/comment-script';
 import { handleProfileSync } from './handlers/profile-sync';
 import { handleSourceProfileScan } from './handlers/source-profile-scan';
@@ -80,6 +81,8 @@ async function main() {
   };
 
   await work(boss, Q.TargetBrowser, cfg.COLLECTOR_CONCURRENCY, log, (p, job) => collectors.run(() => handleTargetBrowser(ctx, p.runId, node.id, job.retryCount)));
+  await work(boss, Q.GroupPost, cfg.PUBLISHER_CONCURRENCY, log, (p, job) => retryable(() => publishers.run(() => handleGroupPost(ctx, p.runId, node.id, job.retryCount))));
+  await work(boss, Q.FriendCollection, 1, log, (p, job) => handleTargetBrowser(ctx, p.runId, node.id, job.retryCount));
   await work(boss, Q.SourcePoll, cfg.COLLECTOR_CONCURRENCY, log, (p, job) => retryable(() => collectors.run(() => handleSourcePoll(ctx, p, job.retryCount))));
   await work(boss, Q.SourceProfileScan, 1, log, (p, job) => retryable(() => collectors.run(() => handleSourceProfileScan(ctx, p, job.retryCount))));
   await work(boss, Q.CommentScan, 1, log, (p, job) => retryable(() => collectors.run(() => handleCommentScan(ctx, p, job.retryCount))));

@@ -1,6 +1,6 @@
 import { Q, type PublishSnapshot } from '@seedingsys/contracts';
-import { activeKillSwitch, calendarForPublicationSlot, enqueue, prepareCommentDrafts, tx } from '@seedingsys/db';
-import { commentReplayBody, facebookPostLink } from '@seedingsys/domain';
+import { activeKillSwitch, calendarForPublicationSlot, enqueue, prepareCommentDrafts, rolePlanKey, tx } from '@seedingsys/db';
+import { commentReplayBody, facebookPostLink, removeAdvertisingLinks } from '@seedingsys/domain';
 import type { CoreCtx } from '../ctx';
 
 /** Replay one comment at a time on each verified post, after the source scan completes. */
@@ -17,6 +17,7 @@ export async function dispatchAutomaticComments(ctx: CoreCtx): Promise<number> {
       SELECT status FROM comment_scans WHERE source_post_id=sp.id AND source_profile_scan_id IS NULL ORDER BY created_at DESC,id DESC LIMIT 1
     ) scan ON true
     WHERE p.status='PUBLISHED_VERIFIED' AND p.auto_replay_comments AND p.permalink IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM comment_role_plans r WHERE r.source_post_id=sp.id AND r.destination_id=p.target_id)
       AND calendar.stopped_at IS NULL AND (s.enabled OR (calendar.id IS NOT NULL AND scan.status='COMPLETE'))
       AND ((scan.status IS NULL AND s.collect_comments) OR (scan.status='COMPLETE' AND EXISTS (
         SELECT 1 FROM source_comments c
@@ -48,6 +49,7 @@ export async function dispatchAutomaticComments(ctx: CoreCtx): Promise<number> {
       const calendar = await calendarForPublicationSlot(t, p.slotId);
       if (calendar?.stoppedAt) return 0;
       await t.$queryRaw`SELECT id FROM source_posts WHERE id=${p.sourcePostId}::uuid FOR UPDATE`;
+      if (await t.commentRolePlan.findUnique({ where: rolePlanKey(p.sourcePostId, p.targetId), select: { id: true } })) return 0;
       const source = await t.source.findFirst({ where: {
         id: p.post.sourceId, publishComments: true,
         mappings: { some: { targetId: p.targetId, enabled: true, target: { enabled: true, connector: 'fb-web', profile: { isNot: null } } } },
@@ -77,7 +79,7 @@ export async function dispatchAutomaticComments(ctx: CoreCtx): Promise<number> {
       for (const row of rows) {
         if (row.status !== 'DRAFT' || !row.authorTargetId || !row.autoAuthor || row.text !== row.source.text) continue;
         if (row.source.parentExternalId && !postedParents.has(row.source.parentExternalId)) continue;
-        const text = commentReplayBody(row.text, row.source.text);
+        const text = commentReplayBody(removeAdvertisingLinks(row.text), row.source.text);
         if (!text) continue;
         const authorTargetId = audience === 'PUBLIC' ? row.authorTargetId : p.targetId;
         if (await activeKillSwitch(t, { sourceId: source.id, targetId: authorTargetId, connector: 'fb-web' })) continue;

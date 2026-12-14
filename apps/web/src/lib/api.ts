@@ -1,14 +1,24 @@
+import type { CustomerTool } from '@seedingsys/contracts';
 import { cookies } from 'next/headers';
 import { redirect } from 'next/navigation';
+import { cache } from 'react';
 
 export const API_URL = (process.env.API_URL ?? 'http://127.0.0.1:3001').replace(/\/$/, '');
 export const COOKIE = 'ss_token';
 
 export type Role = 'admin' | 'reviewer' | 'operator' | 'viewer';
-export interface Session {
-  token: string;
+export interface Identity {
   role: Role;
   actor: string;
+  tool?: CustomerTool;
+}
+
+export interface Session extends Identity {
+  token: string;
+}
+
+export function sessionHome(identity: Identity) {
+  return identity.tool ? `/${identity.tool}` : '/';
 }
 
 export class ApiError extends Error {
@@ -22,8 +32,7 @@ export class ApiError extends Error {
 
 /** Server-side call to the SeedingSys API with the signed-in user's token. */
 export async function apiGet<T>(path: string, token?: string): Promise<T> {
-  const t = token ?? (await cookies()).get(COOKIE)?.value;
-  if (!t) redirect('/login');
+  const t = token ?? (await getSession()).token;
   let res: Response;
   try {
     res = await fetch(`${API_URL}/api${path}`, { headers: { Authorization: `Bearer ${t}` }, cache: 'no-store' });
@@ -39,11 +48,23 @@ export async function apiGet<T>(path: string, token?: string): Promise<T> {
 }
 
 /** Current session (role comes from the API, never trusted from the browser). */
-export async function getSession(): Promise<Session> {
+export const getAuthenticatedSession = cache(async (): Promise<Session> => {
   const token = (await cookies()).get(COOKIE)?.value;
   if (!token) redirect('/login');
-  const me = await apiGet<{ role: Role; actor: string }>('/me', token);
-  return { token, role: me.role, actor: me.actor };
+  const me = await apiGet<Identity>('/me', token);
+  return { ...me, token };
+});
+
+export async function getSession() {
+  const session = await getAuthenticatedSession();
+  if (session.tool) redirect(sessionHome(session));
+  return session;
+}
+
+export async function getToolSession(tool: CustomerTool) {
+  const session = await getAuthenticatedSession();
+  if (session.tool && session.tool !== tool) redirect(sessionHome(session));
+  return session;
 }
 
 export const can = {

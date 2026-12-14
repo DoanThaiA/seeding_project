@@ -1,14 +1,16 @@
 import type { Locator, Page } from 'playwright-core';
-import type { ReadComment, ReadCommentsResult, ReadConnector } from '@seedingsys/connectors-core';
-import { contentText, facebookPostId, removeAdvertisingLinks, stableMediaKey } from '@seedingsys/domain';
+import type { ReadComment, ReadCommentProgress, ReadCommentsResult, ReadConnector } from '@seedingsys/connectors-core';
+import { contentText, facebookPostId, facebookSourceUrl, stableMediaKey } from '@seedingsys/domain';
+import { parseViTime } from './vi-time';
 
 const ALL_COMMENTS = /^(?:tất cả bình luận|all comments)$/i;
 const SORT_COMMENTS = /^(?:phù hợp nhất|liên quan nhất|mới nhất|most relevant|newest|top comments)$/i;
+const HIDDEN_COMMENTS = /^(?:(?:xem|hiển thị) (?:các |tất cả )?bình luận (?:đã|bị) ẩn|(?:view|see|show) (?:all )?hidden comments)$/i;
 const EXPAND = /^(?:(?:xem|hiển thị|tải) (?:(?:các|thêm|tất cả|[\d.,]+) )*(?:bình luận|phản hồi|(?:câu |lượt )?trả lời)(?: (?:khác|trước đó|trước|cũ hơn|mới hơn))?|(?:view|see|show|load) (?:(?:all|more|previous|older|newer|[\d.,]+) )*(?:comments?|repl(?:y|ies))(?: more)?|[\d.,]+ (?:phản hồi|(?:câu |lượt )?trả lời|repl(?:y|ies)))(?:\s*[.…])?$/i;
 const OPEN = /^(?:comment(?: on .+)?|bình luận(?: về bài viết .+)?)(?:,\s*[\d.,]+\s*(?:bình luận|comments?))?$/i;
 
 interface Observation {
-  comments: Array<Omit<ReadComment, 'postedAt'> & { date?: string }>;
+  comments: Array<Omit<ReadComment, 'postedAt'> & { date?: string; dateLabel?: string; relativeLabel?: string }>;
   count?: number;
   empty: boolean;
   end: boolean;
@@ -24,6 +26,7 @@ interface Observation {
 
 interface PrimaryThread {
   aliases: string[];
+  photoStoryIds: string[];
   author?: string;
   count?: number;
   exactVideo: boolean;
@@ -38,16 +41,19 @@ function evaluateCommentPage<T, A>(page: Page, read: (arg: A, postIdFromUrl: typ
     facebookPostId.toString() + '))((value) => value)');
 }
 
-async function primaryThread(page: Page, postId: string, knownPostIds: string[] = [], identity?: CommentIdentity): Promise<PrimaryThread> {
+async function primaryThread(page: Page, postId: string, knownPostIds: string[] = [], identity?: CommentIdentity,
+  knownCommentIds: string[] = []): Promise<PrimaryThread> {
   const caption = contentText(identity?.text ?? '');
   const mediaKeys = identity?.mediaRefs.flatMap(ref => stableMediaKey(ref) ?? []) ?? [];
   return evaluateCommentPage<PrimaryThread, {
-    id: string; knownPostIds: string[]; caption: string; mediaKeys: string[]; postedAt?: number;
-  }>(page, ({ id, knownPostIds, caption, mediaKeys, postedAt }, postIdFromUrl) => {
+    id: string; knownPostIds: string[]; knownCommentIds: string[]; caption: string; mediaKeys: string[]; postedAt?: number;
+  }>(page, ({ id, knownPostIds, knownCommentIds, caption, mediaKeys, postedAt }, postIdFromUrl) => {
     const aliases = new Set([id, ...knownPostIds]);
     const hasNumericAlias = [...aliases].some(key => /^\d+$/.test(key));
     const roots = new Map<string, any[]>();
     const reels: any[] = [];
+    const photoStories: Array<{ id?: string; post_id?: string; legacy_fbid?: string }> = [];
+    const photo = /^\/photo(?:\.php)?\/?$/.test(location.pathname) && postIdFromUrl(new URL(location.href)) === id;
     const postKey = (value: string) => {
       try {
         const url = new URL(value, location.href);
@@ -70,6 +76,10 @@ async function primaryThread(page: Page, postId: string, knownPostIds: string[] 
           }
           const reel = item.result?.data?.video;
           if (aliases.has(String(reel?.id)) && reel?.creation_story) reels.push(reel.creation_story);
+          if (photo && item.__typename === 'Photo' && String(item.id) === id) {
+            if (item.container_story) photoStories.push(item.container_story);
+            if (item.creation_story) photoStories.push(item.creation_story);
+          }
           for (const value of Object.values(item)) if (value && typeof value === 'object') pending.push(value);
         }
       } catch {}
@@ -79,15 +89,41 @@ async function primaryThread(page: Page, postId: string, knownPostIds: string[] 
       if (/^\d+$/.test(value)) return value;
       try { return /^S:_I\d+:(\d+)(?::\1)?$/.exec(atob(value))?.[1]; } catch { return undefined; }
     };
+    const photoStoryIds = [...new Set(photoStories.flatMap(story => [story.id, story.post_id, story.legacy_fbid]
+      .flatMap(value => storyId(value) ?? [])))];
     const exact = [...roots.values()].filter(copies => copies.some(node => {
       const story = node.comet_sections.content.story;
       return [node.id, node.legacy_fbid, story.id, story.legacy_fbid]
         .some(value => aliases.has(String(value)) || aliases.has(storyId(value) ?? '')) ||
         [node.permalink_url, story.permalink_url].some(value => value && aliases.has(postKey(value) ?? ''));
     }));
+    const feedbackFor = (node: any) => {
+      const story = node.comet_sections?.feedback?.story;
+      const ufi = story?.story_ufi_container?.story ?? story;
+      return ufi?.feedback_context?.feedback_target_with_context ?? node.feedback;
+    };
+    const renderingFeedback = (feedback: any) => feedback?.comment_list_renderer?.feedback;
+    const commentConnection = (renderer: any) => renderer?.comment_rendering_instance_for_feed_location?.comments
+      ?? renderer?.comment_rendering_instance?.comments;
+    const commentNodes = (connection: any) => connection?.nodes ?? connection?.edges?.map((edge: { node: unknown }) => edge.node) ?? [];
+    // Facebook can render the same story under a numeric id instead of its pfbid. A comment id previously verified
+    // on this post, or linked on the exact permalink, also identifies the corresponding structured thread.
+    const verifiedComments = new Set(knownCommentIds);
+    if (!exact.length) {
+      for (const anchor of Array.from(document.querySelectorAll<HTMLAnchorElement>('a[href*="comment_id="]'))) {
+        if (!anchor.getClientRects().length || anchor.closest('[aria-hidden="true"]') || !aliases.has(postKey(anchor.href) ?? '')) continue;
+        const url = new URL(anchor.href);
+        const key = url.searchParams.get('reply_comment_id') ?? url.searchParams.get('comment_id');
+        if (key && /^\d+$/.test(key)) verifiedComments.add(key);
+      }
+    }
+    const matchingComments = exact.length || !verifiedComments.size ? [] : [...roots.values()].filter(copies => copies.some(node =>
+      commentNodes(commentConnection(renderingFeedback(feedbackFor(node)))).some((comment: any) =>
+        comment?.__typename === 'Comment' && verifiedComments.has(String(comment.legacy_fbid)),
+      )));
     // An older permalink can resolve to a new pfbid. Match its structured story
     // against the archived post before accepting the numeric comment thread id.
-    const matchingContent = exact.length ? [] : [...roots.values()].filter(copies => copies.some(node => {
+    const matchingContent = exact.length || matchingComments.length ? [] : [...roots.values()].filter(copies => copies.some(node => {
       const sections = node.comet_sections.content.story.comet_sections;
       const story = node.comet_sections.content.story;
       const message = sections?.message?.story?.message?.text ?? story.message?.text;
@@ -109,7 +145,7 @@ async function primaryThread(page: Page, postId: string, knownPostIds: string[] 
       }
       return false;
     }));
-    const matches = exact.length ? exact : matchingContent;
+    const matches = exact.length ? exact : matchingComments.length ? matchingComments : matchingContent;
     const nodes = matches.length === 1 ? matches[0] : [];
     const comments: PrimaryThread['comments'] = [];
     const ids = new Map<string, string>();
@@ -128,36 +164,51 @@ async function primaryThread(page: Page, postId: string, knownPostIds: string[] 
         if (key) aliases.add(key);
       }
       const title = sections?.header?.story?.comet_sections?.title?.story;
-      author ??= content.actors?.[0]?.name ?? title?.actors?.[0]?.name ?? node.actors?.[0]?.name;
-      const feedback = ufi?.feedback_context?.feedback_target_with_context ?? node.feedback;
-      const connection = feedback?.comment_list_renderer?.feedback?.comment_rendering_instance_for_feed_location?.comments;
+      const owner = node.actors?.[0] ?? title?.actors?.[0] ?? content.actors?.[0];
+      author ??= owner?.name;
+      const feedback = feedbackFor(node);
+      const renderer = renderingFeedback(feedback);
+      const connection = commentConnection(renderer);
       const pending = [{ connection, parentId: undefined as string | undefined }];
       const total = feedback?.total_comment_count ?? node.feedback?.total_comment_count
-        ?? (connection?.total_count === 0 && connection.page_info?.has_next_page === false ? 0 : undefined);
-      if (typeof total === 'number') count = Math.max(count ?? 0, total);
+        ?? renderer?.comment_rendering_instance?.comments?.total_count ?? connection?.total_count;
+      if (Number.isSafeInteger(total) && total >= 0 && (total > 0 || connection?.page_info?.has_next_page === false
+        || feedback?.total_comment_count === 0 || node.feedback?.total_comment_count === 0)) {
+        count = Math.max(count ?? 0, total);
+      }
       while (pending.length) {
         const { connection, parentId } = pending.pop()!;
-        for (const c of connection?.nodes ?? connection?.edges?.map((edge: { node: unknown }) => edge.node) ?? []) {
+        for (const c of commentNodes(connection)) {
           if (!c || c.__typename !== 'Comment' || !c.legacy_fbid) continue;
           const externalId = String(c.legacy_fbid);
           ids.set(String(c.id), externalId);
           const parent = c.comment_direct_parent;
+          const authorId = c.author?.id == null ? undefined : String(c.author.id);
+          const ownerId = owner?.id == null ? undefined : String(owner.id);
           comments.push({ externalId, text: c.body?.text ?? c.preferred_body?.text ?? '', authorName: c.author?.name,
+            authorExternalId: authorId, authorProfileUrl: c.author?.url,
+            isPostAuthor: authorId && ownerId ? authorId === ownerId : undefined,
             parentExternalId: parentId ?? (parent?.legacy_fbid == null ? parent?.id : String(parent.legacy_fbid)),
             date: typeof c.created_time === 'number' ? new Date(c.created_time * 1000).toISOString() : undefined });
-          const replies = c.feedback?.replies ?? c.replies;
-          if (replies?.edges || replies?.nodes) pending.push({ connection: replies, parentId: externalId });
+          for (const replies of [c.feedback?.replies, c.feedback?.replies_connection, c.replies]) {
+            if (commentNodes(replies).length) pending.push({ connection: replies, parentId: externalId });
+          }
         }
       }
     }
-    return { aliases: [...aliases], author, count, exactVideo: reels.length > 0, comments: comments.map(c => ({
+    return { aliases: [...aliases], photoStoryIds, author, count, exactVideo: reels.length > 0, comments: comments.map(c => ({
       ...c, parentExternalId: c.parentExternalId && (ids.get(c.parentExternalId) ?? c.parentExternalId),
     })) };
-  }, { id: postId, knownPostIds, caption, mediaKeys, postedAt: identity?.postedAt?.getTime() });
+  }, { id: postId, knownPostIds, knownCommentIds, caption, mediaKeys, postedAt: identity?.postedAt?.getTime() });
 }
 
 export async function confirmedCommentPostIds(page: Page, postId: string): Promise<string[]> {
-  return (await primaryThread(page, postId)).aliases;
+  const { aliases, photoStoryIds } = await primaryThread(page, postId);
+  return [...aliases, ...photoStoryIds];
+}
+
+export async function confirmedThreadComments(page: Page, postId: string, aliases: string[]) {
+  return (await primaryThread(page, postId, aliases)).comments;
 }
 
 interface ObservationInput {
@@ -167,6 +218,7 @@ interface ObservationInput {
   mediaPost: boolean;
   exactVideo: boolean;
   expand: string;
+  hiddenComments: string;
   beforeMediaOpen?: string[];
   mountedMediaThread?: string;
   nextControlId: number;
@@ -174,7 +226,7 @@ interface ObservationInput {
 
 function observeComments(page: Page, input: ObservationInput): Promise<Observation> {
   return evaluateCommentPage<Observation, ObservationInput>(page, ({
-    aliases, seedIds, author, mediaPost, exactVideo, expand, beforeMediaOpen, mountedMediaThread, nextControlId,
+    aliases, seedIds, author, mediaPost, exactVideo, expand, hiddenComments, beforeMediaOpen, mountedMediaThread, nextControlId,
   }, postIdFromUrl) => {
     const seeds = new Set(seedIds);
     const article = 'article,[role="article"],[data-commentid],[data-comment-id],[aria-label^="Bình luận dưới "],[aria-label^="Phản hồi bình luận "],[aria-label^="Bình luận của "],[aria-label^="Comment by "],[aria-label^="Reply by "]';
@@ -291,6 +343,17 @@ function observeComments(page: Page, input: ObservationInput): Promise<Observati
       }
     }
     trusted ??= mediaRoot && anchors.some(anchor => mediaRoot.contains(anchor)) ? mediaRoot : undefined;
+    if (mediaPost && currentPost && aliases.includes(currentPost)) {
+      const rails = new Set(anchors.map(anchor => anchor.closest('aside,[role="complementary"]')).filter(rail => rail && visible(rail)));
+      const [rail] = rails;
+      const verified = new Set(anchors);
+      const foreign = allLinks.some(anchor => {
+        if (!rail?.contains(anchor) || verified.has(anchor) || !visible(anchor)) return false;
+        const story = postIdFromUrl(new URL(anchor.href));
+        return !!story && !aliases.includes(story);
+      });
+      if (rails.size === 1 && rail && !foreign) trusted = rail;
+    }
     // The video viewer can mount its discussion in a side panel outside <main>.
     // Scope pagination to that panel, stopping before any other comment thread.
     const panelAnchor = beforeMediaOpen && main && anchors.find(anchor => !main.contains(anchor));
@@ -327,6 +390,7 @@ function observeComments(page: Page, input: ObservationInput): Promise<Observati
     const allSelected = menuElements.some(el => panel.contains(el) && el.getClientRects().length &&
       el.matches('button,[role=button]') && /^(?:tất cả bình luận|all comments)$/i.test(label(el)));
     const expansionPattern = new RegExp(expand, 'i');
+    const hiddenPattern = new RegExp(hiddenComments, 'i');
     const replyControl = /(?:trả lời|phản hồi|repl(?:y|ies))/i;
     const knownCards = new Set(anchors.map(anchor => anchor.closest(article)).filter(Boolean));
     const commentOwner = (el: HTMLElement) => {
@@ -345,7 +409,8 @@ function observeComments(page: Page, input: ObservationInput): Promise<Observati
       const foreignComment = !owner && card && Array.from(card.querySelectorAll(anchorSelector)).some(a => a !== el && a.closest(article) === card);
       const bodyMore = !!owner && /^(?:xem thêm|see more)$/i.test(text)
         && !!el.closest('[data-comment-text],[data-ad-preview="message"],[dir="auto"]');
-      if (!bodyMore && (!expansionPattern.test(text) || foreignComment
+      const readHidden = hiddenPattern.test(text) && !!trusted?.contains(el);
+      if (!bodyMore && (!(expansionPattern.test(text) || readHidden) || foreignComment
         || (!owner && !(reply ? trusted : panel)?.contains(el)))) return [];
       if (el instanceof HTMLAnchorElement && !['', '#'].includes(el.getAttribute('href') ?? '')) {
         const url = new URL(el.href);
@@ -394,23 +459,68 @@ function observeComments(page: Page, input: ObservationInput): Promise<Observati
       }
     }
     const comments: Observation['comments'] = [];
+    const knownRoots = new Map<string, string>();
     document.querySelector('[data-ss-last-comment]')?.removeAttribute('data-ss-last-comment');
     let lastCard: Element | undefined;
     for (const [card, link] of links) {
       if (ambiguous.has(card)) continue;
       lastCard = card;
       const own = (selector: string) => Array.from(card.querySelectorAll<HTMLElement>(selector)).filter(el => el.closest(article) === card);
-      const messages = own('[data-comment-text],[data-ad-preview="message"],[dir="auto"]').filter(el =>
-        !el.closest('a,button,[role="button"],h2,h3,h4,[role="heading"]') && el.innerText.trim());
+      const bodySelector = '[data-comment-text],[data-ad-preview="message"]';
+      const messages = own(bodySelector).filter(visible);
+      if (!messages.length) messages.push(...own('[dir="auto"]').filter(el => visible(el) &&
+        !el.closest('a,button,[role="button"],h2,h3,h4,[role="heading"]') && el.innerText.trim()));
       const topMessages = messages.filter(el => !messages.some(other => other !== el && other.contains(el)));
       const text = topMessages.map(el => el.innerText.trim()).join('\n');
-      const named = own('[data-comment-author],h2 a,h3 a,h4 a,[role="heading"] a')[0]?.innerText.trim();
+      const nameLink = own('[data-comment-author],h2 a,h3 a,h4 a,[role="heading"] a')[0];
+      const named = nameLink?.innerText.trim();
       const label = card.getAttribute('aria-label') ?? '';
       const authorName = named || label.match(/^(?:bình luận (?:của|dưới tên)|reply by|comment by)\s+(.+?)(?:\s+\d.*)?$/i)?.[1];
-      const nested = card.parentElement?.closest(article);
-      const parentExternalId = card.getAttribute('data-parent-comment-id') || (nested && links.get(nested)?.externalId) || link.parentExternalId;
-      comments.push({ ...link, text, authorName, ...(parentExternalId && parentExternalId !== link.externalId && { parentExternalId }),
-        date: own('time[datetime]')[0]?.getAttribute('datetime') ?? undefined });
+      const href = nameLink?.closest<HTMLAnchorElement>('a[href]')?.href;
+      const profile = href ? new URL(href) : undefined;
+      const authorProfileUrl = profile && (profile.origin === location.origin || /^(?:www\.|m\.|web\.)?facebook\.com$/i.test(profile.hostname))
+        ? 'https://www.facebook.com' + profile.pathname + profile.search : undefined;
+      const badge = own('[aria-label],[data-comment-author-badge],span').some(el => !el.children.length
+        && !el.closest('[data-comment-text],[data-ad-preview="message"],[dir="auto"]')
+        && /^(?:tác giả|author|original poster)$/i.test((el.getAttribute('aria-label') ?? el.innerText).trim()));
+      const time = own('time[datetime]')[0];
+      const epoch = own('[data-utime]').map(el => Number(el.getAttribute('data-utime')))
+        .find(value => Number.isSafeInteger(value) && value >= 1_000_000_000 && value <= 4_000_000_000);
+      const stamp = own('a[href*="comment_id="]').find(el => /^(?:vừa xong|bây giờ|just now|hôm nay|hôm qua|\d{1,4}\s*(?:[smhdwp]|giây|phút|giờ|ngày|tuần|tháng|năm|seconds?|mins?|hours?|days?|weeks?)(?!\p{L}))/iu.test(el.innerText.trim())
+        || Boolean(el.title || el.getAttribute('aria-label')));
+      const rail = card.closest('aside,[role="complementary"]');
+      const replyCardLabel = /^(?:phản hồi bình luận|reply by)\b/iu;
+      const isReply = replyCardLabel.test(label);
+      let nested = card.parentElement?.closest(article);
+      if (!nested && !link.parentExternalId && isReply && rail) {
+        for (let node: Element | null = card; node && node !== rail; node = node.parentElement) {
+          const previous = node.previousElementSibling;
+          if (previous?.matches(article)) {
+            nested = previous;
+            break;
+          }
+          if (previous && Array.from(previous.querySelectorAll(article)).some(nearby =>
+            !replyCardLabel.test(nearby.getAttribute('aria-label') ?? ''))) break;
+        }
+      }
+      const parentLink = nested && links.get(nested);
+      const parentExternalId = card.getAttribute('data-parent-comment-id') || parentLink?.externalId || link.parentExternalId;
+      if (isReply && !parentExternalId && !seeds.has(link.externalId)) continue;
+      const permalink = new URL(link.permalink);
+      if (parentExternalId && parentLink && !permalink.searchParams.has('reply_comment_id')) {
+        const root = knownRoots.get(parentExternalId) ?? new URL(parentLink.permalink).searchParams.get('comment_id');
+        if (root) {
+          permalink.searchParams.set('comment_id', root);
+          permalink.searchParams.set('reply_comment_id', link.externalId);
+        }
+      }
+      const root = permalink.searchParams.get('comment_id');
+      if (root) knownRoots.set(link.externalId, root);
+      comments.push({ ...link, permalink: permalink.href, text, authorName, authorProfileUrl, isPostAuthor: badge ? true : undefined,
+        ...(parentExternalId && parentExternalId !== link.externalId && { parentExternalId }),
+        date: time?.getAttribute('datetime') ?? (epoch ? new Date(epoch * 1000).toISOString() : undefined),
+        dateLabel: stamp?.title || stamp?.getAttribute('aria-label') || undefined,
+        relativeLabel: stamp?.innerText.trim() });
     }
     lastCard?.setAttribute('data-ss-last-comment', '1');
     const labels = Array.from(panel.querySelectorAll<HTMLElement>('button,[role="button"],[data-comment-count]'))
@@ -455,13 +565,16 @@ export async function collectVisibleComments(
   page: Page,
   postId: string,
   deadline: number,
-  onProgress: (readCount: number, expectedCount?: number) => Promise<void>,
+  onProgress: ReadCommentProgress,
   knownPostIds: string[] = [],
-  { mediaPost = false, knownCommentIds = [], identity }: {
-    mediaPost?: boolean; knownCommentIds?: string[]; identity?: CommentIdentity;
+  { mediaPost = false, knownCommentIds = [], identity, maxDeadline = deadline }: {
+    mediaPost?: boolean; knownCommentIds?: string[]; identity?: CommentIdentity; maxDeadline?: number;
   } = {},
 ): Promise<ReadCommentsResult> {
   const seen = new Map<string, ReadComment>();
+  const positions = new Map<string, number>();
+  const pending = new Map<string, ReadComment>();
+  let checkpointAt = 0;
   const clicked = new Map<string, number>();
   let nextControlId = 1;
   let count: number | undefined;
@@ -474,41 +587,71 @@ export async function collectVisibleComments(
   let quietSince = Date.now();
   let lastVisible = '';
   let sortAttempts = 0;
-  let primary = await primaryThread(page, postId, knownPostIds, identity);
+  let primary = await primaryThread(page, postId, knownPostIds, identity, knownCommentIds);
+  const structuredComments = new Map(primary.comments.map(comment => [comment.externalId, comment]));
   count = primary.count;
   const pageOrigin = new URL(page.url()).origin;
+  const startedAt = Date.now();
+  let measuredDeadline = deadline;
+  const readUntil = () => Math.min(maxDeadline, Math.max(measuredDeadline, startedAt + Math.ceil((count ?? 0) / 100) * 60_000));
   const result = (complete: boolean, detail?: string): ReadCommentsResult => ({ comments: [...seen.values()], complete, expectedCount: count, detail });
-  const store = ({ date, ...comment }: Observation['comments'][number]) => {
-    const postedAt = date ? new Date(date) : undefined;
+  const referenceTime = new Date();
+  const store = ({ date, dateLabel, relativeLabel, ...comment }: Observation['comments'][number]) => {
+    const machineTime = date ?? dateLabel;
+    const exact = machineTime && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/i.test(machineTime)
+      ? new Date(machineTime) : undefined;
+    const postedAtExact = !!exact && Number.isFinite(+exact);
+    const postedAt = postedAtExact ? exact : (parseViTime(dateLabel ?? '', referenceTime) ?? parseViTime(relativeLabel ?? '', referenceTime))?.at;
     const previous = seen.get(comment.externalId);
-    const text = removeAdvertisingLinks(comment.text);
-    seen.set(comment.externalId, { ...previous, ...comment, permalink: comment.permalink ?? previous?.permalink,
+    const structured = structuredComments.get(comment.externalId);
+    const text = structured?.text || comment.text;
+    const profile = comment.authorProfileUrl ? facebookSourceUrl(comment.authorProfileUrl) : null;
+    const keepTime = !postedAt || previous?.postedAtExact && !postedAtExact;
+    const next = { ...previous, ...comment, permalink: comment.permalink ?? previous?.permalink,
       authorName: comment.authorName ?? previous?.authorName,
-      parentExternalId: comment.parentExternalId ?? previous?.parentExternalId, text: text || previous?.text || '',
-      postedAt: postedAt && Number.isFinite(+postedAt) ? postedAt : previous?.postedAt });
+      authorExternalId: comment.authorExternalId ?? profile?.searchParams.get('id') ?? profile?.pathname.match(/^\/people\/[^/]+\/(\d+)$/)?.[1] ?? previous?.authorExternalId,
+      authorProfileUrl: profile?.href ?? previous?.authorProfileUrl,
+      isPostAuthor: comment.isPostAuthor ?? previous?.isPostAuthor,
+      parentExternalId: structured?.parentExternalId ?? comment.parentExternalId ?? previous?.parentExternalId, text: text || previous?.text || '',
+      postedAt: keepTime ? previous?.postedAt : postedAt, postedAtExact: keepTime ? previous?.postedAtExact : postedAtExact };
+    if (!previous) positions.set(comment.externalId, seen.size);
+    if (!previous || JSON.stringify(next) !== JSON.stringify(previous)) pending.set(comment.externalId, next);
+    seen.set(comment.externalId, next);
     return !previous || (!!text && text !== previous.text) || (!!comment.parentExternalId && previous.parentExternalId !== comment.parentExternalId);
   };
   primary.comments.forEach(store);
   try {
-    while (Date.now() < deadline) {
+    while (Date.now() < readUntil()) {
       const currentUrl = new URL(page.url());
       const currentPost = facebookPostId(currentUrl);
       if (currentUrl.origin !== pageOrigin || !currentPost || !primary.aliases.includes(currentPost)) {
         return result(false, 'Facebook đã chuyển khỏi bài đang quét. Đã lưu phần bình luận và phản hồi đọc được.');
       }
       const found = await observeComments(page, { aliases: primary.aliases, seedIds: [...knownCommentIds, ...seen.keys()], author: primary.author,
-        mediaPost, exactVideo: primary.exactVideo, expand: EXPAND.source, beforeMediaOpen, mountedMediaThread, nextControlId });
+        mediaPost, exactVideo: primary.exactVideo, expand: EXPAND.source, hiddenComments: HIDDEN_COMMENTS.source,
+        beforeMediaOpen, mountedMediaThread, nextControlId });
       nextControlId = found.nextControlId;
       mountedMediaThread = found.mountedMediaThread;
       if (found.count !== undefined) count = Math.max(count ?? 0, found.count);
       const visibleIds = found.comments.map(comment => comment.externalId).join(',');
+      const priorCount = seen.size;
       const changed = found.comments.map(store).some(Boolean);
+      if (count && seen.size > priorCount && seen.size >= 25 && Date.now() - startedAt >= 30_000) {
+        const projected = startedAt + (Date.now() - startedAt) * count / seen.size * 1.2;
+        measuredDeadline = Math.max(measuredDeadline, projected);
+      }
       if (changed) clicked.clear();
       if (changed || visibleIds !== lastVisible) quietSince = Date.now();
       lastVisible = visibleIds;
       all ||= found.allSelected;
       sawSort ||= found.sortAvailable;
-      await onProgress(seen.size, count);
+      const checkpoint = pending.size && (pending.size >= 100 || Date.now() - checkpointAt >= 10_000)
+        ? [...pending].map(([id, comment]) => ({ position: positions.get(id)!, comment })) : undefined;
+      await onProgress(seen.size, count, checkpoint);
+      if (checkpoint) {
+        pending.clear();
+        checkpointAt = Date.now();
+      }
 
       const root = page.locator('[data-ss-comment-scope]').first();
       const taggedAll = page.locator('[data-ss-comment-all]');
@@ -576,12 +719,13 @@ export async function collectVisibleComments(
       const verified = parentsKnown && (seen.size === 0 && (count === 0 || (count === undefined && found.empty))
         || unfiltered && (count === seen.size || (topLevel > 0 && count === topLevel) || (count === undefined && found.end)));
       const settleMs = verified ? 2400 : 6500;
-      if (!refreshed && idle >= 1600 && !verified && (!found.comments.length || (count !== undefined && seen.size < count))) {
+      if (!refreshed && idle >= 1600 && !verified && (!found.comments.length || count === undefined || seen.size < count)) {
         refreshed = true;
-        const hydrated = await primaryThread(page, postId, knownPostIds, identity);
+        const hydrated = await primaryThread(page, postId, knownPostIds, identity, [...knownCommentIds, ...seen.keys()]);
         primary = { ...hydrated, aliases: [...new Set([...primary.aliases, ...hydrated.aliases])], author: hydrated.author ?? primary.author,
           exactVideo: hydrated.exactVideo || primary.exactVideo };
         if (hydrated.count !== undefined) count = Math.max(count ?? 0, hydrated.count);
+        for (const row of hydrated.comments) structuredComments.set(row.externalId, row);
         if (hydrated.comments.map(store).some(Boolean)) quietSince = Date.now();
         continue;
       }
@@ -600,6 +744,9 @@ export async function collectVisibleComments(
           return result(true, `Facebook hiển thị ${topLevel} bình luận gốc. Đã đọc thêm ${seen.size - topLevel} phản hồi.`);
         }
         return result(true);
+      }
+      if (count !== undefined && seen.size < count) {
+        return result(false, `Facebook báo ${count} bình luận. Phiên đọc lấy được ${seen.size} sau khi mở các trang và nhánh phản hồi đang hiển thị.`);
       }
       return result(false, seen.size
         ? 'Đã kiểm tra hết các trang và nhánh phản hồi đang hiển thị. Facebook chưa xác nhận đã trả đủ bình luận.'

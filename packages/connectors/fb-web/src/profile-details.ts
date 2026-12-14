@@ -90,7 +90,9 @@ export async function readProfileIntro(page: Page) {
       const mains = Array.from(document.querySelectorAll('main,[role="main"]'));
       const visible = (element: Element) => element.getClientRects().length && !element.closest('[aria-hidden="true"],[hidden]');
       const text = (element: Element) => (element as HTMLElement).innerText.trim();
-      const candidates = [...new Set(mains.flatMap(main => Array.from(main.querySelectorAll(headingSelector))))].filter(visible);
+      const feed = 'article,[role="article"],[role="feed"],[data-pagelet^="FeedUnit"]';
+      const candidates = [...new Set(mains.flatMap(main => Array.from(main.querySelectorAll(headingSelector))))]
+        .filter(element => visible(element) && !element.closest(feed));
       const intro = candidates.filter(element => new RegExp(introPattern, 'i').test(text(element)));
       const matches = intro.length ? intro : candidates.filter(element => new RegExp(personalPattern, 'i').test(text(element)));
       const headings = matches.filter(element => !matches.some(other => element !== other && element.contains(other)));
@@ -98,7 +100,6 @@ export async function readProfileIntro(page: Page) {
       const [heading] = headings;
       const explicit = '[data-profile-bio],[data-testid="profile-bio"]';
       const controls = 'button,[role="button"]';
-      const feed = 'article,[role="article"],[data-pagelet^="FeedUnit"]';
       let card: Element | undefined;
       let scope: Element | null = heading.parentElement;
       while (scope && !mains.includes(scope)) {
@@ -256,16 +257,19 @@ function aboutRoute(value: string, profile: URL, aliases: ReadonlySet<string>) {
 }
 
 /** Confirm that navigation kept the same profile and landed on the requested About tab. */
-export async function readProfileSections(page: Page, profile: URL, aliases: ReadonlySet<string>, assertSession: () => Promise<void>) {
+export async function readProfileSections(page: Page, profile: URL, aliases: ReadonlySet<string>, assertSession: () => Promise<void>,
+  options: { check?: () => Promise<void>; omitUnlisted?: boolean } = {}) {
   const open = async (href: string) => {
+    await options.check?.();
     const response = await page.goto(href, { waitUntil: 'domcontentloaded', timeout: 10_000 }).catch(() => null);
+    if (response?.status() === 429) throw new ConnectorError('RATE_LIMITED', 'Facebook đang giới hạn truy cập mục Giới thiệu.');
     await assertSession();
     return response?.ok() ? aboutRoute(page.url(), profile, aliases) : undefined;
   };
   const links = () => page.locator('a[role="tab"][href]:visible').evaluateAll(elements =>
     elements.map(element => ({ href: (element as HTMLAnchorElement).href,
       selected: element.getAttribute('aria-selected') === 'true' || ['true', 'page'].includes(element.getAttribute('aria-current') ?? '') })));
-  const homeAbout = (await links()).find(link => aboutRoute(link.href, profile, aliases) === 'about');
+  const homeAbout = (await links()).find(link => ['about', 'about_overview'].includes(aboutRoute(link.href, profile, aliases) ?? ''));
   const firstRoute = await open(homeAbout?.href ?? aboutUrl(profile, 'overview').href);
   const firstUrl = page.url();
   if (firstRoute) {
@@ -282,12 +286,19 @@ export async function readProfileSections(page: Page, profile: URL, aliases: Rea
   for (const key of PROFILE_ABOUT_SECTIONS) {
     let categories: Section['categories'] = [];
     const tab = 'about_' + key;
-    if (key === 'overview' && (firstRoute === 'about' || firstRoute === 'about_overview') && !directory) {
-      categories = await readSection(page, key, undefined, tabs.get('about_overview')?.href);
+    const overview = tabs.get('about_overview');
+    const listed = tabs.has(tab) || (key === 'overview' && (firstRoute === 'about_overview' || (firstRoute === 'about' && !directory))) ||
+      (key === 'contact_and_basic_info' && !!directory);
+    if (options.omitUnlisted && discoverable && !listed) continue;
+    if (key === 'overview') {
+      const route = overview && page.url() !== overview.href && firstRoute !== 'about_overview' ? await open(overview.href) : firstRoute;
+      if (route === 'about_overview' || (route === 'about' && !directory)) {
+        categories = await readSection(page, key, undefined, overview?.href);
+      }
     } else if (key === 'contact_and_basic_info' && directory) {
       const route = directory.selected && page.url() === firstUrl && firstRoute ? firstRoute : await open(directory.href);
       if (route === 'about' || route === 'directory_personal_details') categories = await readSection(page, key, directory.href);
-    } else if (key !== 'overview' && (tabs.has(tab) || !discoverable)) {
+    } else if (tabs.has(tab) || !discoverable) {
       const route = await open(tabs.get(tab)?.href ?? aboutUrl(profile, key).href);
       if (route === tab) categories = await readSection(page, key, undefined, tabs.get(tab)?.href);
     }

@@ -11,9 +11,9 @@ const errorDetail = (error: unknown) => isConnectorError(error) ? error.message.
 const transient = (error: unknown): error is ConnectorError => isConnectorError(error) && ['TRANSIENT', 'RATE_LIMITED'].includes(error.kind);
 
 export async function handleSourceProfileScan(ctx: BrowserCtx, job: JobPayload<typeof Q.SourceProfileScan>, retryCount = 0) {
-  const { scanId, phase, readTargetId } = job;
+  const { scanId, phase, readTargetId, cursor } = job;
   const run = await ctx.db.sourceProfileScan.findUnique({ where: { id: scanId }, include: { source: true } });
-  if (!run || run.phase !== phase) return;
+  if (!run || run.phase !== phase || (phase === 'POSTS' && run.historyCursor !== (cursor ?? null))) return;
   const where = { id: run.id, phase };
   const sourceKey = { id: run.sourceId, externalRef: run.sourceRef, connector: run.connector, resetGeneration: run.resetGeneration };
   const defer = () => tx(ctx.db, async t => {
@@ -27,7 +27,8 @@ export async function handleSourceProfileScan(ctx: BrowserCtx, job: JobPayload<t
       throw new Error('Nguồn A đã thay đổi cấu hình hoặc đã làm lại kho.');
     }
     if (phase === 'POSTS') {
-      const result = await handleSourcePoll(ctx, { sourceId: run.sourceId, profileScanId: run.id, profileReadTargetId: readTargetId });
+      const result = await handleSourcePoll(ctx, { sourceId: run.sourceId, profileScanId: run.id, profileReadTargetId: readTargetId,
+        profileScanCursor: cursor });
       if (result.outcome === 'OK' || result.outcome === 'OBSOLETE') return;
       if (result.outcome === 'WAITING_FOR_ACCOUNT' || result.outcome === 'ALREADY_RUNNING') {
         await defer();

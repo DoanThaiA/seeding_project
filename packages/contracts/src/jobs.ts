@@ -6,6 +6,8 @@ import { z } from 'zod';
  */
 export const Q = {
   TargetBrowser: 'target.browser',
+  GroupPost: 'group.post',
+  FriendCollection: 'friend.collection',
   SourcePoll: 'source.poll',
   SourceProfileScan: 'source.profile.scan',
   ProfileSync: 'profile.sync',
@@ -18,6 +20,8 @@ export const Q = {
   CommentPublish: 'comment.publish',
   CommentScriptStep: 'comment.script.step',
   CommentScriptGenerate: 'comment.script.generate',
+  CommentRolePlan: 'comment.role.plan',
+  CommentRoleDue: 'comment.role.due',
   PersonaSummary: 'persona.summary',
   AssetFetch: 'asset.fetch',
   ContentRewrite: 'content.rewrite',
@@ -38,10 +42,12 @@ export const SOURCE_POLL_BUSY_RETRIES = 16;
 
 export const JobSchemas = {
   [Q.TargetBrowser]: z.object({ runId: id }),
+  [Q.GroupPost]: z.object({ runId: id }),
+  [Q.FriendCollection]: z.object({ runId: id }),
   [Q.SourcePoll]: z.object({
     sourceId: id, collectComments: z.boolean().optional(), scheduled: z.boolean().optional(), requestedAt: z.string().datetime().optional(),
   }),
-  [Q.SourceProfileScan]: z.object({ scanId: id, phase: z.enum(['PROFILE', 'POSTS']), readTargetId: id.optional() }),
+  [Q.SourceProfileScan]: z.object({ scanId: id, phase: z.enum(['PROFILE', 'POSTS']), readTargetId: id.optional(), cursor: z.string().optional() }),
   [Q.ProfileSync]: z.object({ syncId: id, step: z.number().int().min(0) }),
   [Q.ProfileSyncPublish]: z.object({ syncId: id }),
   [Q.ProfileArtwork]: z.object({ mappingId: id, requestId: id }),
@@ -52,6 +58,8 @@ export const JobSchemas = {
   [Q.CommentPublish]: z.object({ replayId: id, sendVersion: z.number().int().min(1), automatic: z.boolean().optional() }),
   [Q.CommentScriptStep]: z.object({ stepId: id, sendVersion: z.number().int().min(1) }),
   [Q.CommentScriptGenerate]: z.object({ generationId: id }),
+  [Q.CommentRolePlan]: z.object({ planId: id, requestedAt: z.string().datetime() }),
+  [Q.CommentRoleDue]: z.object({ planId: id }),
   [Q.PersonaSummary]: z.object({ runId: id }),
   [Q.AssetFetch]: z.object({ assetId: id }),
   [Q.ContentRewrite]: z.object({ variantId: id, useAi: z.boolean().optional() }),

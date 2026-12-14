@@ -1,13 +1,12 @@
 import Link from 'next/link';
 import { AutoRefresh } from '@/components/client';
-import { apiGet, can, getSession } from '@/lib/api';
-import type { PersonaSummary } from '../personas/types';
-import { ScriptEditor, ScriptRun, type Script, type ScriptSummary } from './CommentScripts';
+import { apiGet, can, getToolSession } from '@/lib/api';
+import { ScriptEditor, ScriptRun, type CommentTarget, type Script, type ScriptSummary } from './CommentScripts';
 
 export default async function CommentScriptsPage({ searchParams }: { searchParams: Promise<Record<string, string | string[] | undefined>> }) {
-  const session = await getSession();
+  const session = await getToolSession('comment-scripts');
   const [query, scripts, targets] = await Promise.all([searchParams, apiGet<ScriptSummary[]>('/comment-scripts', session.token),
-    apiGet<PersonaSummary[]>('/personas', session.token)]);
+    apiGet<CommentTarget[]>(session.tool ? '/comment-scripts/targets' : '/personas', session.token)]);
   const canEdit = can.operate(session.role);
   const selected = query.new === '1' && canEdit ? undefined : scripts.find(script => script.id === query.id) ?? scripts[0];
   const script = selected ? await apiGet<Script>(`/comment-scripts/${selected.id}`, session.token) : undefined;
@@ -28,7 +27,8 @@ export default async function CommentScriptsPage({ searchParams }: { searchParam
         {!scripts.length && <p className="muted">Chưa lưu kịch bản.</p>}
       </nav>
       {canEdit && !script?.startedAt ? <ScriptEditor key={script ? `${script.id}:${script.version}` : defaultTargetId ?? 'new'} script={script}
-        defaultTargetId={defaultTargetId} targets={targets} /> : script ? <ScriptRun script={script} canOperate={canEdit} /> : null}
+        defaultTargetId={defaultTargetId} targets={targets} showPersonaContext={!session.tool} />
+        : script ? <ScriptRun script={script} canOperate={canEdit} /> : null}
     </div>
   </div>;
 }

@@ -1,10 +1,11 @@
 import { FbWebPublishConnector, fbWebOptionsFromEnv } from '@seedingsys/connectors-fb-web';
-import { COMMENT_PREVIEW_KIND, COMMENT_PREVIEW_MS, CommentPostSnapshot, Q, TARGET_HEALTH_KIND, TARGET_HEALTH_TEXT,
-  type TargetHealthResult, type TargetHealthState } from '@seedingsys/contracts';
+import { COMMENT_PREVIEW_KIND, COMMENT_PREVIEW_MS, CommentPostSnapshot, FRIEND_COLLECTION_KIND, GROUP_SEARCH_KIND, GROUP_SEARCH_WAIT_MS,
+  GroupSearchData, Q, TARGET_HEALTH_KIND, TARGET_HEALTH_TEXT, type TargetHealthResult, type TargetHealthState } from '@seedingsys/contracts';
 import { accountResource, acquireLease, activeKillSwitch, audit, enqueue, json, releaseLease, tx } from '@seedingsys/db';
 import { facebookScriptPost } from '@seedingsys/domain';
 import type { BrowserCtx } from '../ctx';
 import { withTimeout } from '../runtime/timeout';
+import { handleFriendCollection } from './friend-collection';
 
 export async function handleTargetBrowser(ctx: BrowserCtx, runId: string, nodeId: string, retry: number) {
   const { db, clock } = ctx;
@@ -19,20 +20,49 @@ export async function handleTargetBrowser(ctx: BrowserCtx, runId: string, nodeId
   if (!claimed.count) return;
   const target = run.target;
   const preview = run.kind === COMMENT_PREVIEW_KIND;
-  const lease = await acquireLease(db, { resource: accountResource(target.id), holder: ctx.workerId, now: clock.now(),
-    ttlMs: preview ? COMMENT_PREVIEW_MS : 55 * 60_000 });
+  const groupSearch = run.kind === GROUP_SEARCH_KIND;
+  const otherNode = groupSearch && target.profile?.workerNodeId && target.profile.workerNodeId !== nodeId;
+  const lease = otherNode ? null : await acquireLease(db, { resource: accountResource(target.id), holder: ctx.workerId, now: clock.now(),
+    ttlMs: groupSearch ? GROUP_SEARCH_WAIT_MS : preview ? COMMENT_PREVIEW_MS : 55 * 60_000 });
   try {
-    if (+clock.now() - +run.createdAt >= (preview ? COMMENT_PREVIEW_MS : 60 * 60_000)) throw new Error('Yêu cầu đã hết thời gian.');
+    const waitMs = groupSearch ? GROUP_SEARCH_WAIT_MS : preview ? COMMENT_PREVIEW_MS : 60 * 60_000;
+    if (+clock.now() - +run.createdAt >= waitMs) throw new Error('Yêu cầu đã hết thời gian.');
     if (!lease) {
       await tx(db, async t => {
         const queued = await t.targetBrowserRun.updateMany({ where: { ...where, status: 'RUNNING' },
-          data: { status: 'QUEUED', message: 'Đang chờ phiên trình duyệt xử lý xong lượt trước.' } });
-        if (queued.count) await enqueue(t, Q.TargetBrowser, { runId }, { startAfter: new Date(+clock.now() + 30_000) });
+          data: { status: 'QUEUED', message: otherNode ? 'Đang chờ máy worker giữ hồ sơ Facebook.' : 'Đang chờ phiên trình duyệt xử lý xong lượt trước.' } });
+        if (queued.count) await enqueue(t, run.kind === FRIEND_COLLECTION_KIND ? Q.FriendCollection : Q.TargetBrowser,
+          { runId }, { startAfter: new Date(+clock.now() + (groupSearch ? 5000 : 30_000)) });
       });
       return;
     }
     if (target.connector !== 'fb-web' || (target.profile?.workerNodeId && target.profile.workerNodeId !== nodeId))
       throw new Error('Cần chạy trên máy worker đang giữ hồ sơ Facebook của tài khoản này.');
+    if (run.kind === FRIEND_COLLECTION_KIND) {
+      await handleFriendCollection(ctx, run, lease);
+      return;
+    }
+    if (groupSearch) {
+      const query = GroupSearchData.parse(run.results);
+      if (!target.profile || !target.enabled || target.externalId !== query.targetExternalId ||
+        await activeKillSwitch(db, { targetId: target.id, connector: target.connector })) {
+        throw new Error('Hồ sơ Facebook đã thay đổi hoặc đang tạm dừng.');
+      }
+      const session = await withTimeout(ctx.registry.publisher(target.connector).openSession({ ...target, profileDir: target.profile.profileDir }),
+        35_000, 'mở hồ sơ tìm group', late => late.close());
+      try {
+        const groups = await withTimeout((async () => {
+          if (!session.findPublicGroups || !(await session.checkIdentity(target.externalId)).ok) {
+            throw new Error('Hồ sơ B cần đăng nhập đúng tài khoản Facebook.');
+          }
+          return session.findPublicGroups(query.keyword);
+        })(), 75_000, 'tìm group Facebook');
+        await db.targetBrowserRun.update({ where, data: { status: 'DONE', message: null, results: json({ ...query, groups }) } });
+      } finally {
+        await withTimeout(session.close(), 10_000, 'đóng phiên tìm group').catch(() => undefined);
+      }
+      return;
+    }
     if (preview) {
       const post = facebookScriptPost(run.profileUrl ?? '');
       if (!post || !target.profile) throw new Error('Cần liên kết bài viết và hồ sơ Facebook đã cấu hình.');

@@ -1,7 +1,7 @@
 import type { Db } from '@seedingsys/db';
 import { hashObject, vnDay, type Clock } from '@seedingsys/domain';
 import { PROMPT_VERSION } from './prompts';
-import { LlmBudgetExceededError, LlmUnavailableError, type CommentPlanInput, type LlmEditor, type PersonaInsightInput,
+import { LlmBudgetExceededError, LlmUnavailableError, type CommentPlanInput, type CommentRoleInput, type LlmEditor, type PersonaInsightInput,
   type RewriteInput, type RewriteOutput, type Usage } from './types';
 
 /** USD per million tokens (input, output). Unknown models are priced conservatively. */
@@ -91,6 +91,12 @@ export class LlmGateway {
     const summarize = this.editor.summarizePersona?.bind(this.editor);
     if (!summarize) throw new LlmUnavailableError('persona summary requires an LLM provider');
     return this.generate('persona_summary', runId, () => summarize(input));
+  }
+
+  async assignCommentRoles(input: CommentRoleInput, planId: string) {
+    const assign = this.editor.assignCommentRoles?.bind(this.editor);
+    if (!assign) throw new LlmUnavailableError('comment role assignment requires an LLM provider');
+    return this.generate('comment_role_plan', planId, () => assign(input));
   }
 
   private async generate<T>(refType: string, refId: string, run: () => Promise<{ output: T; usage: Usage[] }>) {

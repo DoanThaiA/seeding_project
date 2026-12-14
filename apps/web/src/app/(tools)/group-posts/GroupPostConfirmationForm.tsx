@@ -1,0 +1,35 @@
+'use client';
+
+import { useState } from 'react';
+import { bff, useSubmit } from '@/components/client';
+
+export function GroupPostConfirmationForm({ id, pendingApproval }: { id: string; pendingApproval: boolean }) {
+  const submit = useSubmit();
+  const [status, setStatus] = useState('');
+  return <details>
+    <summary>Xác nhận sau khi kiểm tra Facebook</summary>
+    <form className="workflow-form" onSubmit={event => {
+      event.preventDefault();
+      const fields = new FormData(event.currentTarget);
+      submit.run(() => bff('POST', `group-posts/${id}/confirm`, {
+        status, ...(status === 'POSTED' ? { permalink: fields.get('permalink') } : {}),
+      }), 'Đã lưu kết quả.');
+    }}>
+      <label>Kết quả kiểm tra
+        <select required value={status} onChange={event => setStatus(event.target.value)} disabled={submit.pending}>
+          <option value="">Chọn kết quả</option>
+          <option value="POSTED">Đã thấy bài trong group</option>
+          {!pendingApproval && <option value="PENDING_APPROVAL">Facebook báo chờ duyệt</option>}
+          <option value="FAILED">Đã kiểm tra và xác nhận bài chưa đăng</option>
+        </select>
+      </label>
+      {status === 'POSTED' && <label>Link bài viết trong group
+        <input name="permalink" required type="url" maxLength={2000} disabled={submit.pending} />
+      </label>}
+      <button type="submit" className="sm" disabled={!status || submit.pending}>
+        {submit.pending ? 'Đang lưu…' : 'Lưu kết quả'}
+      </button>
+      {submit.error && <p className="err" role="alert">{submit.error}</p>}
+    </form>
+  </details>;
+}

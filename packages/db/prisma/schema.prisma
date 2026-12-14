@@ -211,6 +211,8 @@ model SourceProfileScan {
   profileIssue    String?  @map("profile_issue")
   artworkIssue    String?  @map("artwork_issue")
   historyComplete Boolean  @default(false) @map("history_complete")
+  historyCursor   String?  @map("history_cursor")
+  postUrl         String?  @map("post_url")
   historyIssue    String?  @map("history_issue")
   requestedBy     String   @map("requested_by")
   createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
@@ -246,6 +248,7 @@ model TargetAccount {
   capabilities CapabilityCheck[]
   commentAuthors      PublicationComment[] @relation("CommentAuthor")
   commentDestinations PublicationComment[] @relation("CommentDestination")
+  commentRolePlans    CommentRolePlan[]
   groups ProfileGroup[] @relation("ProfileGroupTargets")
   scriptSteps CommentScriptStep[]
 
@@ -486,6 +489,7 @@ model SourcePost {
   revisions    SourcePostRevision[]
   publications Publication[]
   comments     SourceComment[]
+  commentRolePlans CommentRolePlan[]
   commentScans CommentScan[]
   syncItems ProfileSyncItem[]
   aliases   SourcePostAlias[]
@@ -582,8 +586,12 @@ model SourceComment {
   parentExternalId String?   @map("parent_external_id")
   text             String
   authorName       String?   @map("author_name")
+  authorExternalId String?   @map("author_external_id")
+  authorProfileUrl String?   @map("author_profile_url")
+  isPostAuthor     Boolean?  @map("is_post_author")
   permalink        String?
   postedAt         DateTime? @map("posted_at") @db.Timestamptz(3)
+  postedAtExact    Boolean?  @map("posted_at_exact")
   position         Int
   lastSeenAt       DateTime  @map("last_seen_at") @db.Timestamptz(3)
   archiveOnly      Boolean   @default(false) @map("archive_only")
@@ -785,6 +793,10 @@ model PublicationComment {
   destinationId   String              @map("destination_id") @db.Uuid
   sourceCommentId String              @map("source_comment_id") @db.Uuid
   authorTargetId  String?             @map("author_target_id") @db.Uuid
+  roleAuthorExternalId String?        @map("role_author_external_id")
+  rolePlanId      String?             @map("role_plan_id") @db.Uuid
+  rolePosition    Int?                @map("role_position")
+  scheduledAt     DateTime?           @map("scheduled_at") @db.Timestamptz(3)
   autoAuthor      Boolean             @default(false) @map("auto_author")
   text            String
   status          CommentReplayStatus @default(DRAFT)
@@ -797,10 +809,31 @@ model PublicationComment {
   destination TargetAccount  @relation("CommentDestination", fields: [destinationId], references: [id])
   source      SourceComment @relation(fields: [sourceCommentId], references: [id])
   author      TargetAccount? @relation("CommentAuthor", fields: [authorTargetId], references: [id])
+  rolePlan    CommentRolePlan? @relation(fields: [rolePlanId], references: [id], onDelete: SetNull)
   @@unique([destinationId, sourceCommentId])
   @@unique([destinationId, externalId])
   @@index([destinationId, status])
+  @@index([rolePlanId, rolePosition])
   @@map("publication_comments")
+}
+
+model CommentRolePlan {
+  id             String    @id @default(uuid()) @db.Uuid
+  sourcePostId   String    @map("source_post_id") @db.Uuid
+  destinationId  String    @map("destination_id") @db.Uuid
+  status         String    @default("QUEUED")
+  sourceHash     String?   @map("source_hash")
+  result         Json?
+  error          String?
+  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt      DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+  approvedAt     DateTime? @map("approved_at") @db.Timestamptz(3)
+
+  source      SourcePost           @relation(fields: [sourcePostId], references: [id])
+  destination TargetAccount        @relation(fields: [destinationId], references: [id])
+  replays     PublicationComment[]
+  @@unique([sourcePostId, destinationId])
+  @@map("comment_role_plans")
 }
 
 model PublicationAttempt {

@@ -4,7 +4,7 @@ import { COMMENT_GENERATION_MS, COMMENT_PREVIEW_KIND, COMMENT_PREVIEW_MS, Commen
 import { activeKillSwitch, enqueue, tx, type Db } from '@seedingsys/db';
 import { facebookScriptPost, type Clock } from '@seedingsys/domain';
 import { z } from 'zod';
-import { Roles } from './auth';
+import { AllowCustomerTools, Roles } from './auth';
 import { CLOCK, CONFIG, DB } from './tokens';
 import { parse } from './util';
 
@@ -12,6 +12,7 @@ const previewInput = z.object({ targetId: z.string().uuid(), postUrl: z.string()
 const generationInput = z.object({ request: z.string().trim().min(1).max(2000) });
 
 @Controller('comment-scripts/post-previews')
+@AllowCustomerTools('comment-scripts')
 @Roles('operator')
 export class CommentPreviewsController {
   constructor(@Inject(DB) private readonly db: Db, @Inject(CLOCK) private readonly clock: Clock,

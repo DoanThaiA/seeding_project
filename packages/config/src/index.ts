@@ -45,7 +45,7 @@ export const EnvSchema = z.object({
 
   // API
   API_PORT: z.coerce.number().int().default(3001),
-  /** JSON map token → role, e.g. {"dev-admin":"admin"}. Roles: admin | reviewer | operator | viewer */
+  /** JSON map from access codes to internal roles or a customer tool (group-posts / comment-scripts). */
   API_TOKENS: z.string().default('{}'),
 
   SENTRY_DSN: z.string().optional(),

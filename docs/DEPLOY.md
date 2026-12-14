@@ -153,6 +153,25 @@ Compose tự chạy migration trước khi bật api/worker. Caddy tự xin ch�
 
 Mỗi người một mã riêng nếu có thể (thêm vào `API_TOKENS`). Mã được lưu trong cookie `httpOnly`, không lộ cho script trên trang. Đổi hoặc thu hồi mã: sửa `API_TOKENS` rồi khởi động lại `api`.
 
+### 4.1 Bàn giao hai tool cho khách
+
+| Tool | Link trên tên miền triển khai | Giá trị trong `API_TOKENS` |
+|---|---|---|
+| Đăng bài vào group | `https://<DOMAIN>/group-posts` | `group-posts` |
+| Bình luận vào bài viết | `https://<DOMAIN>/comment-scripts` | `comment-scripts` |
+
+1. **Chọn nơi chạy.** Nếu bạn vận hành giúp khách, triển khai Docker Compose trên máy chủ và máy worker theo mục 3. Nếu khách tự vận hành trên Windows, cài trên máy của khách theo mục 2 và đặt HTTPS trước web nếu chia sẻ qua mạng. Hai tool của cùng một khách có thể dùng chung hệ thống. Dùng triển khai, database và profile trình duyệt riêng cho mỗi khách hàng vì mã truy cập chỉ phân quyền theo tool trong cùng một hệ thống.
+2. **Cấp mã theo tool.** Trên máy vận hành, chạy `node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"` một lần cho mỗi mã cần cấp. Trong `.env.core` (Docker) hoặc `.env` (Windows), thêm từng mã vào JSON `API_TOKENS`, với giá trị đúng như trong bảng. Ví dụ rút gọn `{"<mã-quản-trị>":"admin","<mã-khách-1>":"group-posts","<mã-khách-2>":"comment-scripts"}`. Giữ các mục đang dùng khi cập nhật JSON. Khi vừa cập nhật source, chạy lại quy trình build và khởi động ở mục 2 hoặc 3 để web, API và worker cùng dùng bản mới. Trên Docker, khi chỉ sửa mã, chạy `docker compose -f infra/compose/core.yml --env-file .env.core up -d --force-recreate api` để nạp biến môi trường mới.
+3. **Thiết lập Facebook.** Đăng nhập web bằng mã quản trị. Trong **Quản trị luồng → Tài khoản đích**, thêm đích B với ID Facebook của khách, chọn cách đăng **Facebook** và lưu. Bấm **Đăng nhập Facebook** để hệ thống tạo hồ sơ B và mở trình duyệt trên máy worker. Chủ tài khoản tự đăng nhập ở cửa sổ đó rồi đóng trình duyệt. Máy worker cần có phiên đồ họa mà khách có thể truy cập để hoàn thành bước này. Người dùng nhập mã web ở `/login` và được đưa thẳng tới tool được cấp.
+4. **Nghiệm thu rồi bàn giao.** Thử một bài văn bản trong group công khai do khách quản lý và một bình luận trên bài thử. Kiểm tra mỗi mã vào đúng tool, truy cập link tool kia quay về màn hình được cấp và gọi API tool kia trả `403`. Gửi link và mã của từng cá nhân qua kênh phù hợp. Nếu khách tiếp quản vận hành, bàn giao thêm tài khoản máy chủ, cấu hình triển khai và quy trình sao lưu, dùng bí mật và phiên Facebook do khách thiết lập.
+
+### 4.2 VPS đã có Nginx
+
+- Thêm bản ghi A cho tên miền tool trỏ đến VPS. Dùng `infra/compose/nginx-host.yml` cùng `infra/compose/core.yml` để web chỉ nghe trên `127.0.0.1:13080` và PostgreSQL chỉ nghe trên `127.0.0.1:15432`. Có thể đổi cổng bằng `SEEDINGSYS_WEB_PORT` và `SEEDINGSYS_DB_PORT` trong `.env.core`.
+- Chạy `docker compose -p seedingsys-tools -f infra/compose/core.yml -f infra/compose/nginx-host.yml --env-file .env.core up -d --build postgres migrate api worker-core web`. Nếu không dùng R2, đặt `STORAGE_DRIVER=local` và `LOCAL_STORAGE_DIR=/var/lib/seedingsys/objects` để dữ liệu tệp nằm trên volume Docker.
+- Thêm vhost Nginx cho tên miền tool và chuyển yêu cầu đến `http://127.0.0.1:13080`. Giữ `Host` và đặt `X-Forwarded-Proto` theo giao thức từ trình duyệt. Cấp TLS sau khi DNS đã trỏ về VPS. Kiểm tra `nginx -t` trước khi tải lại Nginx.
+- Chạy worker trên máy Windows có phiên đồ họa, dùng cùng phiên bản mã nguồn. Kết nối PostgreSQL qua mạng riêng hoặc đường hầm SSH đến cổng nội bộ của VPS. Đặt `DATABASE_URL` của worker theo kết nối đó, `WORKER_NAME` riêng cho máy, `APP_ENV=pilot-test`, `FB_HEADLESS=true` và `FB_BROWSER_CHANNEL=chrome` nếu dùng Google Chrome đã cài. Sau `pnpm install --frozen-lockfile` và `pnpm db:generate`, chạy `pnpm dev:browser` tại repo trên Windows. Đăng nhập Facebook từ cửa sổ mở trên máy worker theo mục 4.1. Nếu dùng đường hầm SSH, giữ đường hầm hoạt động cùng worker.
+
 ## 5. Kiểm tra sau khi triển khai
 
 - [ ] Đăng nhập được; mã sai bị từ chối; truy cập `/` khi chưa đăng nhập bị chuyển về `/login`.

@@ -66,7 +66,8 @@ export async function handleCommentScriptStep(ctx: BrowserCtx, { stepId, sendVer
       });
       committed = true;
     }), 115_000, 'post script comment');
-    const receipt = facebookScriptComment(result?.permalink);
+    if (!result) throw new Error('Chưa tìm thấy liên kết bình luận sau khi đối chiếu lại. Mở bài Facebook để kiểm tra trước khi gửi lại.');
+    const receipt = facebookScriptComment(result.permalink);
     if (!committed || !receipt || receipt.postId !== post.id || receipt.id !== result?.externalId || (parentLink
       ? receipt.root !== parentLink.root || !receipt.reply || receipt.id === parentLink.id : !!receipt.reply)) {
       throw new Error('Chưa xác minh được liên kết bình luận trên Facebook.');

@@ -83,7 +83,7 @@ describe.skipIf(!BROWSER)('fb-web connector against the mock Facebook UI', () =>
     } finally { mock.bio = undefined; }
   }, 45_000);
   beforeEach(() => {
-    Object.assign(mock, { session: 'OK', vanity: null, defaultAudience: 'Chỉ mình tôi', audienceLocked: false, mangleCaption: false, reelViaMenu: false, pfbidCommentLinks: false, nestedReplies: false, directReplyLabel: 'Viết phản hồi', pfbidPhotoStory: false, rotatingPfbid: false, commentReceiptMode: 'normal', postMode: 'normal', toast: true, posts: [], comments: [] });
+    Object.assign(mock, { session: 'OK', vanity: null, defaultAudience: 'Chỉ mình tôi', audienceLocked: false, mangleCaption: false, reelViaMenu: false, pfbidCommentLinks: false, nestedReplies: false, directReplyLabel: 'Viết phản hồi', pfbidPhotoStory: false, photoProfileCommentLinks: false, rotatingPfbid: false, commentReceiptMode: 'normal', postMode: 'normal', toast: true, posts: [], comments: [] });
   });
 
   const withSession = async <T>(fn: (s: PublishSession) => Promise<T>): Promise<T> => {
@@ -370,6 +370,35 @@ describe.skipIf(!BROWSER)('fb-web connector against the mock Facebook UI', () =>
     });
   });
 
+  it.each(['attached', 'unrelated', 'outside-rail'] as const)('verifies root comments using the exact photo story and visible rail (%s)', async mode => {
+    const text = 'Bình luận trên đúng ảnh';
+    mock.addPost({ id: '801', photoId: '901', caption: 'Ảnh có mã bài khác với mã ảnh',
+      photoProfileReceipt: mode === 'outside-rail' ? 'attached' : mode });
+    mock.photoProfileCommentLinks = mode === 'outside-rail' ? 'outside-rail' : 'single-id';
+    mock.comments.push({ postId: '801', id: '501', text });
+    const post = new URL('/photo/?fbid=901', mock.baseUrl);
+    await withSession(async session => {
+      expect(await session.checkIdentity(target.externalId)).toMatchObject({ ok: true });
+      const receipt = await session.postComment!({ post, text }, async () => {});
+      expect(mock.comments).toHaveLength(2);
+      expect(receipt).toEqual(mode === 'attached'
+        ? { externalId: '601', permalink: post.href + '&comment_id=601' } : null);
+    });
+  });
+
+  it('verifies a comment without a visible permalink by reopening the exact thread without sending again', async () => {
+    const post = mock.addPost({ id: '802', caption: 'Bài có bình luận chỉ hiện trong dữ liệu', structuredReceiptAfterReload: true });
+    const text = 'Bình luận cần xác minh';
+    mock.comments.push({ postId: post.id, id: '501', text, at: Date.now() - 120_000 });
+    const destination = new URL(`/posts/${post.id}`, mock.baseUrl);
+    await withSession(async session => {
+      expect(await session.checkIdentity(target.externalId)).toMatchObject({ ok: true });
+      const receipt = await session.postComment!({ post: destination, text }, async () => {});
+      expect(receipt).toEqual({ externalId: '601', permalink: `${destination.href}?comment_id=601` });
+      expect(mock.comments.map(comment => comment.id)).toEqual(['501', '601']);
+    });
+  });
+
   it('confirms comments and replies whose pfbid link is not in the page data, through the encoded comment link', async () => {
     const post = mock.addPost({ caption: 'Bài có pfbid đổi giữa các lần tải' });
     mock.rotatingPfbid = true;
@@ -397,6 +426,42 @@ describe.skipIf(!BROWSER)('fb-web connector against the mock Facebook UI', () =>
       const reply = await s.postComment!({ post: new URL(root!.permalink), parentId: root!.externalId, text: 'Phản hồi ảnh pfbid' }, async () => {});
       expect(reply?.permalink).toBe(`${root!.permalink}&reply_comment_id=${mock.comments[1].id}`);
       expect(mock.comments[1].parentId).toBe(root!.externalId);
+    });
+  });
+
+  it.each(['rail', 'single-id', 'outside-rail'] as const)('only replies to an encoded profile link in the photo rail (%s)', async placement => {
+    mock.addPost({ id: '801', photoId: '901', caption: 'Ảnh có liên kết bình luận dạng hồ sơ' });
+    mock.comments.push({ postId: '801', id: '501', text: 'Bình luận cha đã xác nhận' });
+    mock.photoProfileCommentLinks = placement;
+    await withSession(async session => {
+      expect(await session.checkIdentity(target.externalId)).toMatchObject({ ok: true });
+      let submissions = 0;
+      const reply = session.postComment!({
+        post: new URL('/photo/?fbid=901&comment_id=501', mock.baseUrl), parentId: '501', text: 'Phản hồi đúng ảnh',
+      }, async () => { submissions++; });
+      if (placement === 'outside-rail') {
+        await expect(reply).rejects.toThrow('Không tìm thấy đúng bình luận cha.');
+        expect(submissions).toBe(0);
+        expect(mock.comments).toHaveLength(1);
+      } else {
+        expect(await reply).toEqual({ externalId: '601',
+          permalink: mock.baseUrl + '/photo/?fbid=901&comment_id=501&reply_comment_id=601' });
+        expect(submissions).toBe(1);
+        expect(mock.comments[1]).toMatchObject({ parentId: '501', text: 'Phản hồi đúng ảnh' });
+        if (placement === 'single-id') {
+          const nested = await session.postComment!({
+            post: new URL(mock.baseUrl + '/photo/?fbid=901&comment_id=501&reply_comment_id=601'),
+            parentId: '601', text: 'Phản hồi cấp hai\n\nCòn nguyên nội dung 🙂',
+          }, async () => { submissions++; });
+          expect(nested?.permalink).toBe(mock.baseUrl + '/photo/?fbid=901&comment_id=501&reply_comment_id=602');
+          expect(mock.comments[2]).toMatchObject({ parentId: '601', text: 'Phản hồi cấp hai\n\nCòn nguyên nội dung 🙂' });
+          const sibling = await session.postComment!({
+            post: new URL(mock.baseUrl + '/photo/?fbid=901&comment_id=501'), parentId: '501', text: 'Một phản hồi khác',
+          }, async () => { submissions++; });
+          expect(sibling?.permalink).toBe(mock.baseUrl + '/photo/?fbid=901&comment_id=501&reply_comment_id=603');
+          expect(mock.comments[3]).toMatchObject({ parentId: '501' });
+        }
+      }
     });
   });
 

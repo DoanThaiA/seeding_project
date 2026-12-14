@@ -1,7 +1,7 @@
 import { BadRequestException, Body, ConflictException, Controller, Get, Inject, NotFoundException, Param, ParseUUIDPipe, Patch, Post, Query } from '@nestjs/common';
 import { z } from 'zod';
 import { ACTIVE, COMMENT_QUEUE_MS, COMMENT_READERS, COMMENT_SENDABLE_STATUSES, COMMENT_STALL_MS, Q, SUCCESS, UNRESOLVED, workflowFor, type PublishSnapshot } from '@seedingsys/contracts';
-import { activeKillSwitch, audit, closeVariantReviewTasks, enqueue, freezeSnapshot, movePublication, moveSlot, openOperatorTask, prepareCommentDrafts, Prisma, SnapshotBlockedError, tx, type Db, type Tx } from '@seedingsys/db';
+import { activeKillSwitch, activeReplayStatuses, advanceRoleCommentSchedule, audit, closeVariantReviewTasks, enqueue, freezeSnapshot, movePublication, moveSlot, openOperatorTask, prepareCommentDrafts, Prisma, rolePlanKey, roleTargetFilter, roleTimeUnavailable, SnapshotBlockedError, tx, type Db, type Tx } from '@seedingsys/db';
 import { commentBody, commentReplayBody, facebookCommentId, facebookPostId as postId, facebookPostLink, facebookUrl, hashObject, removeAdvertisingLinks, type Clock } from '@seedingsys/domain';
 import { Roles, type Principal } from './auth';
 import { CLOCK, DB } from './tokens';
@@ -106,7 +106,7 @@ export class LibraryController {
       } } } },
     });
     if (!post?.latestRevisionId) throw new NotFoundException('Không tìm thấy bài.');
-    const [revision, variants, publications, scan, comments, authors] = await Promise.all([
+    const [revision, variants, publications, scan, comments, authors, rolePlans] = await Promise.all([
       this.db.sourcePostRevision.findUniqueOrThrow({ where: { id: post.latestRevisionId }, select: revisionFields }),
       this.db.contentVariant.findMany({ where: { sourcePostId: id, status: { not: 'SUPERSEDED' } },
         orderBy: [{ targetId: 'asc' }, { createdAt: 'desc' }, { id: 'desc' }], distinct: ['targetId'], select: variantFields }),
@@ -114,13 +114,17 @@ export class LibraryController {
       this.db.commentScan.findFirst({ where: { sourcePostId: id }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }] }),
       this.db.sourceComment.findMany({ where: { sourcePostId: id }, orderBy: [{ position: 'asc' }, { id: 'asc' }],
         select: { id: true, externalId: true, parentExternalId: true, authorName: true, text: true, permalink: true, postedAt: true,
+          postedAtExact: true, isPostAuthor: true,
           replays: { select: { destinationId: true, authorTargetId: true, text: true, status: true, permalink: true, externalId: true, sendDetail: true, updatedAt: true,
+            rolePlanId: true, scheduledAt: true,
             author: { select: { code: true } },
           } } } }),
       this.db.targetAccount.findMany({ where: { enabled: true, connector: { startsWith: 'fb-' } }, select: profileFields, orderBy: { code: 'asc' } }),
+      this.db.commentRolePlan.findMany({ where: { sourcePostId: id }, select: { destinationId: true } }),
     ]);
     const ids = [...new Set([...post.source.mappings.map(m => m.target.id), ...variants.map(v => v.targetId), ...publications.map(p => p.targetId)])];
-    const targets = await this.db.targetAccount.findMany({ where: { id: { in: ids } }, select: { ...profileFields, audience: true }, orderBy: { code: 'asc' } });
+    const targets = await this.db.targetAccount.findMany({ where: { id: { in: ids } },
+      select: { ...profileFields, audience: true, connector: true, profile: { select: { id: true } } }, orderBy: { code: 'asc' } });
     const { source, ...record } = post;
     const timedOut = scan?.status === 'RUNNING' && +this.clock.now() - +scan.updatedAt >= COMMENT_STALL_MS;
     return {
@@ -129,21 +133,25 @@ export class LibraryController {
       revision: revisionView(revision),
       scan: timedOut ? { ...scan, status: 'FAILED', detail: 'Lượt quét đã hết thời gian. Có thể quét lại.' } : scan,
       canScan: !post.archivedAt && COMMENT_READERS.includes(source.connector) && (source.connector === 'fb-graph' || !!post.permalink),
-      comments: comments.map(c => ({ ...c, text: commentBody(c.text), permalink: facebookUrl(c.permalink)?.href ?? null, replays: c.replays.map(r => {
+      comments: comments.map(c => ({ ...c, text: commentBody(removeAdvertisingLinks(c.text)),
+        ...(rolePlans.length > 0 && { originalText: c.text }),
+        permalink: facebookUrl(c.permalink)?.href ?? null, replays: c.replays.map(r => {
         const stale = +this.clock.now() - +r.updatedAt >= (r.status === 'QUEUED' ? COMMENT_QUEUE_MS : COMMENT_STALL_MS);
-        const text = ['DRAFT', 'APPROVED', 'QUEUED', 'FAILED'].includes(r.status) ? commentReplayBody(r.text, c.text) : r.text;
+        const text = !r.rolePlanId && ['DRAFT', 'APPROVED', 'QUEUED', 'FAILED'].includes(r.status) ? commentReplayBody(r.text, c.text) : r.text;
         if (stale && r.status === 'QUEUED') return { ...r, text, status: 'FAILED', sendDetail: 'Hết thời gian chờ worker. Có thể gửi lại.' };
         if (stale && r.status === 'SENDING') return { ...r, status: 'UNKNOWN', sendDetail: 'Chưa rõ kết quả. Đối chiếu trên Facebook.' };
         return { ...r, text };
       }) })),
       authors,
-      destinations: targets.map(target => {
+      rolePlans,
+      destinations: targets.map(({ connector, profile, ...target }) => {
         const publication = publications.find(p => p.targetId === target.id);
         const permalink = facebookUrl(publication?.permalink);
         const variant = publication && !['CANCELLED', 'FAILED_CONFIRMED'].includes(publication.status)
           ? publication.variant : variants.find(v => v.targetId === target.id) ?? publication?.variant;
         return {
           target,
+          commentRoleEligible: target.enabled && connector === 'fb-web' && !!profile,
           publication: publication ? { id: publication.id, status: publication.status, verifiedAt: publication.verifiedAt,
             permalink: permalink?.href ?? null, directLink: !!facebookPostLink(publication.permalink), lastReason: publication.lastReason } : null,
           variant: variant ? variantView(variant, target.audience) : null,
@@ -350,7 +358,7 @@ export class LibraryController {
   @Post('posts/:id/comments/scan')
   @Roles('operator', 'reviewer')
   async queueComments(@Param('id', ParseUUIDPipe) id: string, @Actor() actor: Principal, @Body() body?: unknown) {
-    const { archiveOnly } = parse(z.object({ archiveOnly: z.boolean().optional() }), body ?? {});
+    const { archiveOnly, roleTargetId } = parse(z.object({ archiveOnly: z.boolean().optional(), roleTargetId: z.string().uuid().optional() }), body ?? {});
     const now = this.clock.now();
     return tx(this.db, async t => {
       await t.$queryRaw`SELECT id FROM source_posts WHERE id=${id}::uuid FOR UPDATE`;
@@ -362,6 +370,21 @@ export class LibraryController {
       if (await activeKillSwitch(t, { sourceId: record.sourceId, connector: record.source.connector })) {
         throw new ConflictException('Nguồn đang bị tạm dừng bằng công tắc dừng.');
       }
+      if (roleTargetId) {
+        const target = await t.targetAccount.findFirst({ where: { id: roleTargetId, ...roleTargetFilter, OR: [
+          { publications: { some: { sourcePostId: id } } },
+          { mappings: { some: { sourceId: record.sourceId, enabled: true } } },
+        ] }, select: { id: true } });
+        if (!target) throw new ConflictException('Hồ sơ B chưa sẵn sàng cho bước phân vai.');
+        const previous = await t.commentRolePlan.findUnique({ where: rolePlanKey(id, roleTargetId), select: { id: true } });
+        if (!previous) {
+          if (await t.publicationComment.findFirst({ where: { destinationId: roleTargetId, source: { sourcePostId: id },
+            status: { in: [...activeReplayStatuses] } }, select: { id: true } })) {
+            throw new ConflictException('Cần hoàn tất lượt gửi cũ trước khi chuyển sang luồng phân vai.');
+          }
+          await t.commentRolePlan.create({ data: { sourcePostId: id, destinationId: roleTargetId, status: 'PENDING', createdAt: now, updatedAt: now } });
+        }
+      }
       const active = await t.commentScan.findFirst({ where: { sourcePostId: id, OR: [
         { status: 'QUEUED' }, { status: 'RUNNING', updatedAt: { gt: new Date(+now - COMMENT_STALL_MS) } },
       ] } });
@@ -369,7 +392,7 @@ export class LibraryController {
       await t.commentScan.updateMany({ where: { sourcePostId: id, status: 'RUNNING', updatedAt: { lte: new Date(+now - COMMENT_STALL_MS) } },
         data: { status: 'FAILED', detail: 'Lượt quét trước đã hết thời gian.', updatedAt: now } });
       const scan = await t.commentScan.create({ data: { sourcePostId: id, requestedBy: actor.actor, updatedAt: now } });
-      await enqueue(t, Q.CommentScan, { scanId: scan.id, manual: true, archiveOnly });
+      await enqueue(t, Q.CommentScan, { scanId: scan.id, manual: true, archiveOnly: roleTargetId ? true : archiveOnly });
       await audit(t, { entityType: 'source_post', entityId: id, action: 'comments_scan_requested', actor: actor.actor, at: now,
         data: { scanId: scan.id, ...(archiveOnly && { archiveOnly }) } });
       return { scanId: scan.id, queued: true };
@@ -406,6 +429,23 @@ export class LibraryController {
       if (current?.status === 'POSTED') throw new ConflictException('Bình luận này đã ghi nhận đăng.');
       const now = this.clock.now();
       const stale = !!current && +now - +current.updatedAt >= (current.status === 'QUEUED' ? COMMENT_QUEUE_MS : COMMENT_STALL_MS);
+      const rolePlan = await t.commentRolePlan.findUnique({ where: rolePlanKey(id, targetId), select: { id: true, status: true } });
+      if (rolePlan) {
+        if (!current?.rolePlanId || rolePlan.status !== 'APPROVED' || ['draft', 'approve', 'omit'].includes(input.action)) {
+          throw new ConflictException('Hãy sử dụng lịch phân vai đã duyệt cho bài đích này.');
+        }
+        if (input.action === 'send') {
+          if (!comment.postedAt || !comment.postedAtExact) throw new ConflictException(roleTimeUnavailable);
+          const next = await t.publicationComment.findFirst({ where: { rolePlanId: rolePlan.id, status: { notIn: ['POSTED', 'OMITTED'] } },
+            orderBy: [{ rolePosition: 'asc' }, { id: 'asc' }], select: { id: true } });
+          if (current.id !== next?.id || !current.scheduledAt || +current.scheduledAt > +now ||
+            (current.status !== 'FAILED' && !(current.status === 'QUEUED' && stale))) {
+            throw new ConflictException('Chỉ gửi lại bình luận đến lượt xử lý đã thất bại.');
+          }
+        } else if (input.action === 'posted' && !(current.status === 'UNKNOWN' || current.status === 'FAILED' || current.status === 'SENDING' && stale)) {
+          throw new ConflictException('Chỉ đối chiếu bình luận đã được gửi hoặc từng thử gửi.');
+        }
+      }
       const inFlight = current?.status === 'QUEUED' || current?.status === 'SENDING';
       if (inFlight && !stale) throw new ConflictException('Worker đang xử lý bình luận này.');
       const uncertain = current?.status === 'UNKNOWN' || current?.status === 'SENDING';
@@ -457,6 +497,9 @@ export class LibraryController {
         const updated = await t.publicationComment.updateMany({ where: { id: current.id, status: current.status, sendVersion: current.sendVersion },
           data: { status: 'POSTED', externalId: commentId, permalink: actual.href, sendDetail: null, updatedAt: now } });
         if (!updated.count) throw new ConflictException('Lượt gửi đã thay đổi. Tải lại bài.');
+        if (current.rolePlanId) {
+          await advanceRoleCommentSchedule(t, { ...current, rolePlanId: current.rolePlanId }, now, now);
+        }
       } else {
         const text = input.action === 'omit' ? current?.text ?? comment.text : commentReplayBody(removeAdvertisingLinks(input.text), comment.text);
         if (input.action !== 'omit' && !text) throw new BadRequestException('Nhập nội dung bình luận.');
@@ -484,6 +527,9 @@ export class LibraryController {
     @Actor() actor: Principal) {
     return tx(this.db, async t => {
       await t.$queryRaw`SELECT id FROM source_posts WHERE id=${id}::uuid FOR UPDATE`;
+      if (await t.commentRolePlan.findUnique({ where: rolePlanKey(id, targetId), select: { id: true } })) {
+        throw new ConflictException('Hãy duyệt và theo dõi bình luận ở phần phân vai.');
+      }
       const post = await t.sourcePost.findUnique({ where: { id }, select: { sourceId: true, archivedAt: true } });
       if (!post || post.archivedAt) throw new NotFoundException('Không tìm thấy bài hoặc bài đã chuyển vào thùng rác.');
       const pub = await t.publication.findUnique({ where: { targetId_sourcePostId: { targetId, sourcePostId: id } } });
@@ -535,7 +581,7 @@ export class LibraryController {
     if (!current || ![...COMMENT_SENDABLE_STATUSES, 'QUEUED'].includes(current.status) || !pub || !SUCCESS.includes(pub.status) || !facebookPostLink(pub.permalink)) {
       throw new ConflictException('Cần bình luận đã lưu và liên kết trực tiếp của bài đích.');
     }
-    const text = commentReplayBody(removeAdvertisingLinks(current.text), comment.text);
+    const text = current.rolePlanId ? current.text : commentReplayBody(removeAdvertisingLinks(current.text), comment.text);
     if (!text) throw new ConflictException('Bình luận chưa có nội dung để gửi.');
     const author = current.authorTargetId && await t.targetAccount.findFirst({ where: { id: current.authorTargetId, enabled: true, connector: 'fb-web', profile: { isNot: null } } });
     const target = await t.targetAccount.findUniqueOrThrow({ where: { id: targetId } });

@@ -1,32 +1,47 @@
 import { CanActivate, ExecutionContext, ForbiddenException, Inject, Injectable, SetMetadata, UnauthorizedException } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { timingSafeEqual } from 'node:crypto';
+import { CUSTOMER_TOOLS, type CustomerTool } from '@seedingsys/contracts';
 import type { AppConfig } from '@seedingsys/config';
+import { z } from 'zod';
 import { CONFIG, type Role } from './tokens';
 
 export const ROLES_KEY = 'roles';
 /** Roles allowed on a handler (admin is always allowed). No decorator = any authenticated role. */
 export const Roles = (...roles: Role[]) => SetMetadata(ROLES_KEY, roles);
+const CUSTOMER_TOOLS_KEY = Symbol('customer-tools');
+export const AllowCustomerTools = (...tools: CustomerTool[]) => SetMetadata(CUSTOMER_TOOLS_KEY, tools);
+
+const accountType = z.enum(['admin', 'reviewer', 'operator', 'viewer', ...CUSTOMER_TOOLS]);
+const tokenConfig = z.record(z.string().min(1), accountType);
 
 export interface Principal {
   role: Role;
   actor: string;
+  tool?: CustomerTool;
 }
 
 /**
- * Bearer-token RBAC for the pilot (tokens → roles in API_TOKENS). Replace with SSO before
- * opening the web UI beyond the operations team.
+ * API_TOKENS maps each bearer token to an internal role or a single customer tool.
+ * Customer tokens may use only endpoints explicitly marked for their tool.
  */
 @Injectable()
 export class AuthGuard implements CanActivate {
-  private readonly tokens: Array<{ token: Buffer; role: Role; label: string }>;
+  private readonly tokens: Array<{ token: Buffer; principal: Principal }>;
 
   constructor(
     @Inject(Reflector) private readonly reflector: Reflector,
     @Inject(CONFIG) cfg: AppConfig,
   ) {
-    const map = JSON.parse(cfg.API_TOKENS) as Record<string, Role>;
-    this.tokens = Object.entries(map).map(([t, role], i) => ({ token: Buffer.from(t), role, label: `${role}#${i + 1}` }));
+    const map = tokenConfig.safeParse(JSON.parse(cfg.API_TOKENS));
+    if (!map.success) throw new Error('API_TOKENS must map access codes to supported roles or tools.');
+    this.tokens = Object.entries(map.data).map(([token, account], index) => {
+      const actor = `api:${account}#${index + 1}`;
+      const principal: Principal = account === 'group-posts' || account === 'comment-scripts'
+        ? { role: 'operator', actor, tool: account }
+        : { role: account, actor };
+      return { token: Buffer.from(token), principal };
+    });
   }
 
   canActivate(ctx: ExecutionContext): boolean {
@@ -36,9 +51,15 @@ export class AuthGuard implements CanActivate {
     const given = Buffer.from(h.startsWith('Bearer ') ? h.slice(7) : '');
     const hit = this.tokens.find((t) => t.token.length === given.length && timingSafeEqual(t.token, given));
     if (!hit) throw new UnauthorizedException();
-    const allowed = this.reflector.getAllAndOverride<Role[] | undefined>(ROLES_KEY, [ctx.getHandler(), ctx.getClass()]);
-    if (allowed && hit.role !== 'admin' && !allowed.includes(hit.role)) throw new ForbiddenException();
-    req.principal = { role: hit.role, actor: `api:${hit.label}` } satisfies Principal;
+    const targets = [ctx.getHandler(), ctx.getClass()];
+    const { principal } = hit;
+    if (principal.tool) {
+      const tools = this.reflector.getAllAndOverride<CustomerTool[]>(CUSTOMER_TOOLS_KEY, targets);
+      if (!tools?.includes(principal.tool)) throw new ForbiddenException();
+    }
+    const allowed = this.reflector.getAllAndOverride<Role[]>(ROLES_KEY, targets);
+    if (allowed && principal.role !== 'admin' && !allowed.includes(principal.role)) throw new ForbiddenException();
+    req.principal = { ...principal };
     return true;
   }
 }

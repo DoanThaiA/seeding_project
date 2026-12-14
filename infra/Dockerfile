@@ -11,6 +11,7 @@ COPY apps ./apps
 COPY packages ./packages
 COPY scripts ./scripts
 RUN pnpm install --frozen-lockfile && DATABASE_URL=postgresql://build@localhost/build pnpm db:generate
+RUN install -d -o node -g node /var/lib/seedingsys/objects
 
 ENV NODE_ENV=production
 USER node

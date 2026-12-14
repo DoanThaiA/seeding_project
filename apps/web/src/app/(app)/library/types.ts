@@ -33,6 +33,7 @@ export interface Revision {
 
 export interface Destination {
   target: Profile & { audience: string };
+  commentRoleEligible: boolean;
   publication: { id: string; status: PublicationStatus; permalink: string | null; directLink: boolean; verifiedAt: string | null; lastReason: string | null } | null;
   variant: { id: string; caption: string | null; contentType: string; status: string; expiresAt: string | null; reviewReasons: string[];
     mediaIncomplete?: boolean; missingMedia?: number;
@@ -45,6 +46,9 @@ export interface CommentReplay {
   author: { code: string } | null;
   status: 'DRAFT' | 'APPROVED' | 'QUEUED' | 'SENDING' | 'FAILED' | 'UNKNOWN' | 'POSTED' | 'OMITTED';
   sendDetail: string | null;
+  rolePlanId: string | null;
+  scheduledAt: string | null;
+  updatedAt: string;
   text: string;
   permalink: string | null;
 }
@@ -55,8 +59,11 @@ export interface SourceComment {
   parentExternalId: string | null;
   authorName: string | null;
   text: string;
+  originalText?: string;
   permalink: string | null;
   postedAt: string | null;
+  postedAtExact: boolean | null;
+  isPostAuthor: boolean | null;
   replays: CommentReplay[];
 }
 
@@ -65,10 +72,12 @@ export interface PostDetail {
     archivedAt: string | null; retiredByReset: boolean };
   source: Profile & { connector: string };
   revision: Revision;
-  scan: { status: 'QUEUED' | 'RUNNING' | 'COMPLETE' | 'PARTIAL' | 'FAILED'; readCount: number; expectedCount: number | null; detail: string | null } | null;
+  scan: { status: 'QUEUED' | 'RUNNING' | 'COMPLETE' | 'PARTIAL' | 'FAILED'; readCount: number; expectedCount: number | null;
+    detail: string | null; updatedAt: string } | null;
   canScan: boolean;
   comments: SourceComment[];
   authors: Profile[];
+  rolePlans: Array<{ destinationId: string }>;
   destinations: Destination[];
 }
 

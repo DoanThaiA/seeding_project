@@ -9,6 +9,8 @@ import { handleContentRewrite, handleContentValidate, schedulerTick, type CoreCt
 import { dispatchProfileSync } from './maintenance/profile-sync-publish';
 import { handleCommentScriptGeneration } from './handlers/comment-script-generate';
 import { handlePersonaInsight } from './handlers/persona-insight';
+import { handleCommentRolePlan } from './handlers/comment-role-plan';
+import { dispatchDueRoleComment } from './maintenance/comment-role-plans';
 
 async function main() {
   const cfg = loadConfig();
@@ -42,6 +44,9 @@ async function main() {
   await work(boss, Q.ContentRewrite, cfg.LLM_MAX_CONCURRENCY, log, (p) => handleContentRewrite(ctx, p));
   await work(boss, Q.CommentScriptGenerate, cfg.LLM_MAX_CONCURRENCY, log,
     ({ generationId }, job) => handleCommentScriptGeneration(ctx, generationId, job.retryCount));
+  await work(boss, Q.CommentRolePlan, cfg.LLM_MAX_CONCURRENCY, log,
+    (input, job) => handleCommentRolePlan(ctx, input, job.retryCount));
+  await work(boss, Q.CommentRoleDue, 2, log, async ({ planId }) => { await dispatchDueRoleComment(ctx, planId); });
   await work(boss, Q.PersonaSummary, cfg.LLM_MAX_CONCURRENCY, log,
     ({ runId }, job) => handlePersonaInsight(ctx, runId, job.retryCount));
   await work(boss, Q.ContentValidate, 3, log, (p) => handleContentValidate(ctx, p));

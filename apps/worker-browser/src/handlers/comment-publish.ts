@@ -1,6 +1,8 @@
+import { setTimeout as wait } from 'node:timers/promises';
 import { isConnectorError, type PublishSession } from '@seedingsys/connectors-core';
-import { COMMENT_PUBLISH_RETRIES, COMMENT_QUEUE_MS, SUCCESS, type PublishSnapshot } from '@seedingsys/contracts';
-import { accountResource, acquireLease, activeKillSwitch, assertLeaseHeld, audit, calendarForPublicationSlot, releaseLease, tx, type Tx } from '@seedingsys/db';
+import { COMMENT_PUBLISH_RETRIES, COMMENT_QUEUE_MS, COMMENT_ROLE_PREPARE_MS, SUCCESS, type PublishSnapshot } from '@seedingsys/contracts';
+import { accountResource, acquireLease, activeKillSwitch, advanceRoleCommentSchedule, assertLeaseHeld, audit, calendarForPublicationSlot,
+  lockCommentPost, releaseLease, rolePlanKey, roleTimeUnavailable, tx, type Tx } from '@seedingsys/db';
 import { commentReplayBody, facebookCommentId, facebookPostId, facebookPostLink, facebookUrl, RetryLaterError } from '@seedingsys/domain';
 import type { BrowserCtx } from '../ctx';
 
@@ -13,16 +15,24 @@ export async function handleCommentPublish(ctx: BrowserCtx, { replayId, sendVers
   if (!replay) return;
   const { author, source, destinationId } = replay;
   const expiresAt = +replay.updatedAt + COMMENT_QUEUE_MS;
+  const scheduledAt = replay.rolePlanId ? replay.scheduledAt : null;
   let session: PublishSession | undefined;
   let lease: Awaited<ReturnType<typeof acquireLease>> = null;
-  let started = false;
+  let submittedAt: Date | undefined;
   try {
     if (+ctx.clock.now() >= expiresAt) throw new Error('Hết thời gian chờ worker. Có thể gửi lại.');
+    if (replay.rolePlanId && (!scheduledAt || +scheduledAt - +ctx.clock.now() > COMMENT_ROLE_PREPARE_MS)) {
+      throw new Error('Bình luận chưa đến giờ theo lịch đã duyệt.');
+    }
+    if (replay.rolePlanId && (!source.postedAt || !source.postedAtExact)) throw new Error(roleTimeUnavailable);
     if (author?.profile?.workerNode && author.profile.workerNode.name !== ctx.actor) {
       throw new RetryLaterError('Chờ worker quản lý hồ sơ bình luận.');
     }
     if (!author?.enabled || author.connector !== 'fb-web' || !author.profile || source.post.archivedAt) {
       throw new Error('Bài nguồn hoặc hồ sơ đăng bình luận hiện không khả dụng.');
+    }
+    if (replay.rolePlanId && replay.roleAuthorExternalId !== author.externalId) {
+      throw new Error('Tài khoản Facebook đã thay đổi kể từ khi duyệt vai bình luận.');
     }
     const publication = await ctx.db.publication.findUnique({ where: { targetId_sourcePostId: { targetId: destinationId, sourcePostId: source.sourcePostId } },
       include: { target: true, variant: { select: { snapshot: true } } } });
@@ -70,18 +80,24 @@ export async function handleCommentPublish(ctx: BrowserCtx, { replayId, sendVers
       post.searchParams.set('comment_id', parentRootId);
       if (parentId && parentId !== parentRootId) post.searchParams.set('reply_comment_id', parentId);
     }
-    const text = commentReplayBody(replay.text, source.text);
-    if (!text) throw new Error('Bình luận trống sau khi bỏ nhãn tác giả.');
+    const text = replay.rolePlanId ? replay.text : commentReplayBody(replay.text, source.text);
+    if (!text.trim()) throw new Error('Bình luận trống.');
     const result = await session.postComment({ post, parentId, text }, async () => {
+      const remaining = scheduledAt ? +scheduledAt - +ctx.clock.now() : 0;
+      if (remaining > 0) await wait(Math.min(remaining, COMMENT_ROLE_PREPARE_MS));
       await tx(ctx.db, async t => {
         const calendar = automatic ? await calendarForPublicationSlot(t, publication.slotId) : null;
         if (calendar?.stoppedAt) throw new Error('Lịch đăng đã dừng.');
         const [current] = await t.$queryRaw<Array<{ archived_at: Date | null }>>`SELECT archived_at FROM source_posts WHERE id=${source.sourcePostId}::uuid FOR SHARE`;
         const now = ctx.clock.now();
+        if (scheduledAt && +now < +scheduledAt) throw new RetryLaterError('Chờ đến giờ gửi bình luận theo lịch đã duyệt.');
         if (+now >= expiresAt || !current || current.archived_at || !await assertLeaseHeld(t, lease!, now, 30_000)) {
           throw new Error('Bài nguồn hoặc phiên đăng không còn hiệu lực.');
         }
         if (await paused(t)) throw new Error('Đăng bình luận vừa được tạm dừng.');
+        if (automatic && await t.commentRolePlan.findUnique({
+          where: rolePlanKey(source.sourcePostId, destinationId), select: { id: true },
+        })) throw new Error('Bài đích đã chuyển sang lịch phân vai bình luận.');
         const valid = await t.publication.findFirst({ where: { id: publication.id, permalink: publication.permalink,
           ...(automatic && { slotId: publication.slotId }), status: { in: [...SUCCESS] }, target: { enabled: true } }, select: { id: true } });
         const authorReady = await t.targetAccount.findFirst({ where: { id: author.id, enabled: true, connector: author.connector,
@@ -103,28 +119,34 @@ export async function handleCommentPublish(ctx: BrowserCtx, { replayId, sendVers
         } });
         if (!changed.count) throw new Error('Lượt gửi đã thay đổi.');
       });
-      started = true;
+      submittedAt = ctx.clock.now();
     });
     const receipt = facebookUrl(result?.permalink);
     const receiptRoot = facebookCommentId(receipt?.searchParams.get('comment_id'));
     const receiptReply = facebookCommentId(receipt?.searchParams.get('reply_comment_id'));
-    if (!started || !result || !receipt || facebookPostId(receipt) !== postId || !/^[A-Za-z0-9_:-]{1,150}$/.test(result.externalId) ||
+    const sentAt = submittedAt;
+    if (!sentAt || !result || !receipt || facebookPostId(receipt) !== postId || !/^[A-Za-z0-9_:-]{1,150}$/.test(result.externalId) ||
       !receiptRoot || (receiptReply ?? receiptRoot) !== facebookCommentId(result.externalId) ||
       (parentRootId ? receiptRoot !== parentRootId || !receiptReply || receiptReply === parentId : !!receiptReply)) {
       throw new Error('Chưa xác minh được liên kết bình luận.');
     }
     await tx(ctx.db, async t => {
+      if (replay.rolePlanId) await lockCommentPost(t, source.sourcePostId);
+      const now = ctx.clock.now();
       const changed = await t.publicationComment.updateMany({ where: { ...where, status: 'SENDING' },
-        data: { status: 'POSTED', ...result, sendDetail: null, updatedAt: ctx.clock.now() } });
-      if (changed.count) await audit(t, { entityType: 'source_post', entityId: source.sourcePostId, actor: ctx.actor,
-        action: 'comment_published', at: ctx.clock.now(), data: { replayId, authorTargetId: author.id, destinationId } });
+        data: { status: 'POSTED', ...result, sendDetail: null, updatedAt: now } });
+      if (!changed.count) return;
+      await audit(t, { entityType: 'source_post', entityId: source.sourcePostId, actor: ctx.actor,
+        action: 'comment_published', at: now,
+        data: { replayId, authorTargetId: author.id, destinationId, submittedAt: sentAt.toISOString() } });
+      if (replay.rolePlanId) await advanceRoleCommentSchedule(t, { ...replay, rolePlanId: replay.rolePlanId }, sentAt, now);
     });
   } catch (err) {
-    if (!started && err instanceof RetryLaterError && retryCount < COMMENT_PUBLISH_RETRIES) throw err;
-    const uncertain = started || (isConnectorError(err) && err.sideEffectPossible);
+    if (!submittedAt && err instanceof RetryLaterError && retryCount < COMMENT_PUBLISH_RETRIES) throw err;
+    const uncertain = !!submittedAt || (isConnectorError(err) && err.sideEffectPossible);
     const detail = uncertain ? 'Chưa xác minh được kết quả. Mở bài đích để đối chiếu và ghi nhận liên kết.'
       : (err instanceof Error ? err.message : 'Không chuẩn bị được bình luận.').slice(0, 350);
-    await ctx.db.publicationComment.updateMany({ where: { ...where, status: started ? 'SENDING' : 'QUEUED' },
+    await ctx.db.publicationComment.updateMany({ where: { ...where, status: submittedAt ? 'SENDING' : 'QUEUED' },
       data: { status: uncertain ? 'UNKNOWN' : 'FAILED', sendDetail: detail, updatedAt: ctx.clock.now() } });
   } finally {
     try {

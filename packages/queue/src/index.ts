@@ -1,5 +1,5 @@
 import PgBoss from 'pg-boss';
-import { COMMENT_PUBLISH_RETRIES, FB_COMMENT_READ_MS, Q, SOURCE_POLL_BUSY_RETRIES, parseJob, type JobPayload, type QueueName } from '@seedingsys/contracts';
+import { COMMENT_PUBLISH_RETRIES, FB_COMMENT_MAX_READ_MS, GROUP_POST_ATTEMPT_MS, GROUP_POST_RETRIES, Q, SOURCE_POLL_BUSY_RETRIES, parseJob, type JobPayload, type QueueName } from '@seedingsys/contracts';
 import { claimOutbox, markOutboxPublished, tx, type Db } from '@seedingsys/db';
 import { captureError, type Logger } from '@seedingsys/observability';
 
@@ -12,6 +12,8 @@ export { PgBoss };
 export const QUEUE_SETTINGS: Record<QueueName, Omit<PgBoss.Queue, 'name'>> = {
   // stately + singletonKey=sourceId → at most one queued and one running poll per source.
   [Q.TargetBrowser]: { policy: 'standard', retryLimit: 1, retryDelay: 10, expireInSeconds: 60 * 60 },
+  [Q.GroupPost]: { policy: 'standard', retryLimit: GROUP_POST_RETRIES, retryDelay: 30, expireInSeconds: GROUP_POST_ATTEMPT_MS / 1000 + 30 },
+  [Q.FriendCollection]: { policy: 'standard', retryLimit: 1, retryDelay: 10, expireInSeconds: 55 * 60 },
   [Q.SourcePoll]: { policy: 'stately', retryLimit: SOURCE_POLL_BUSY_RETRIES, retryDelay: 30, expireInSeconds: 4 * 60 },
   [Q.SourceProfileScan]: { policy: 'stately', retryLimit: 8, retryDelay: 25, expireInSeconds: 5 * 60 },
   [Q.ProfileSync]: { policy: 'standard', retryLimit: 8, retryDelay: 25, expireInSeconds: 5 * 60 },
@@ -20,11 +22,13 @@ export const QUEUE_SETTINGS: Record<QueueName, Omit<PgBoss.Queue, 'name'>> = {
   [Q.ApplyProfileArtwork]: { policy: 'standard', retryLimit: 3, retryDelay: 20, expireInSeconds: 8 * 60 },
   [Q.ProfileDetails]: { policy: 'standard', retryLimit: 3, retryDelay: 20, expireInSeconds: 4 * 60 },
   [Q.ApplyProfileBio]: { policy: 'standard', retryLimit: 3, retryDelay: 20, expireInSeconds: 4 * 60 },
-  [Q.CommentScan]: { policy: 'standard', retryLimit: 6, retryDelay: 30, expireInSeconds: FB_COMMENT_READ_MS / 1000 + 120 },
+  [Q.CommentScan]: { policy: 'standard', retryLimit: 6, retryDelay: 30, expireInSeconds: FB_COMMENT_MAX_READ_MS / 1000 + 120 },
   // A reply waits for its parent through retries: the handler gives up after COMMENT_PUBLISH_RETRIES.
   [Q.CommentPublish]: { policy: 'standard', retryLimit: COMMENT_PUBLISH_RETRIES, retryDelay: 30, expireInSeconds: 4 * 60 },
   [Q.CommentScriptStep]: { policy: 'standard', retryLimit: COMMENT_PUBLISH_RETRIES, retryDelay: 30, expireInSeconds: 5 * 60 },
   [Q.CommentScriptGenerate]: { policy: 'standard', retryLimit: 1, retryDelay: 10, expireInSeconds: 7 * 60 },
+  [Q.CommentRolePlan]: { policy: 'standard', retryLimit: 1, retryDelay: 10, expireInSeconds: 20 * 60 },
+  [Q.CommentRoleDue]: { policy: 'standard', retryLimit: 2, retryDelay: 5, expireInSeconds: 60 },
   [Q.PersonaSummary]: { policy: 'standard', retryLimit: 1, retryDelay: 10, expireInSeconds: 6 * 60 },
   [Q.AssetFetch]: { policy: 'standard', retryLimit: 5, retryDelay: 30, retryBackoff: true, expireInSeconds: 15 * 60 },
   [Q.ContentRewrite]: { policy: 'standard', retryLimit: 2, retryDelay: 20, retryBackoff: true, expireInSeconds: 5 * 60 },

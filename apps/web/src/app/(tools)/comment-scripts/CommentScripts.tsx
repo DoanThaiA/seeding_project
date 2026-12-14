@@ -6,7 +6,7 @@ import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { ActionButton, bff, useSubmit } from '@/components/client';
-import type { PersonaDetail, PersonaSummary } from '../personas/types';
+import type { PersonaDetail, PersonaSummary } from '@/app/(app)/personas/types';
 import { PostContent, useCommentJob, type GeneratedDraft, type PostSnapshot } from './PostPreparation';
 
 type Status = 'DRAFT' | 'QUEUED' | 'SENDING' | 'FAILED' | 'UNKNOWN' | 'POSTED';
@@ -17,6 +17,8 @@ export type ScriptSummary = { id: string; name: string; startedAt: string | null
 export type Script = Omit<ScriptSummary, 'steps'> & { postUrl: string; resolvedUrl: string | null; postSnapshot: PostSnapshot | null;
   version: number; steps: Step[] };
 type Draft = { name: string; postUrl: string; steps: Array<StepInput & { key: number }> };
+export type CommentTarget = Pick<PersonaSummary, 'id' | 'code' | 'name' | 'canComment'>
+  & Partial<Pick<PersonaSummary, 'sourceCode' | 'description' | 'insight'>>;
 
 const blankStep: StepInput = { targetId: '', text: '', replyTo: null, replyUrl: null };
 const labels: Record<Status, string> = {
@@ -24,7 +26,7 @@ const labels: Record<Status, string> = {
   UNKNOWN: 'Cần đối chiếu', POSTED: 'Đã ghi nhận',
 };
 
-function PersonaContext({ target }: { target: PersonaSummary }) {
+function PersonaContext({ target }: { target: CommentTarget }) {
   const [open, setOpen] = useState(false);
   const [details, setDetails] = useState<PersonaDetail | null>(null);
   const [failed, setFailed] = useState(false);
@@ -53,7 +55,9 @@ function PersonaContext({ target }: { target: PersonaSummary }) {
   </details>;
 }
 
-export function ScriptEditor({ script, targets, defaultTargetId }: { script?: Script; targets: PersonaSummary[]; defaultTargetId?: string }) {
+export function ScriptEditor({ script, targets, defaultTargetId, showPersonaContext }: {
+  script?: Script; targets: CommentTarget[]; defaultTargetId?: string; showPersonaContext: boolean;
+}) {
   const router = useRouter();
   const submit = useSubmit();
   const [dirty, setDirty] = useState(!script);
@@ -165,7 +169,7 @@ export function ScriptEditor({ script, targets, defaultTargetId }: { script?: Sc
               {draft.steps.slice(0, index).map((previous, position) => <option key={previous.key} value={position}>Trả lời bước {position + 1}</option>)}
             </select></label>
           </div>
-          {byId.has(step.targetId) && <PersonaContext key={step.targetId} target={byId.get(step.targetId)!} />}
+          {showPersonaContext && byId.has(step.targetId) && <PersonaContext key={step.targetId} target={byId.get(step.targetId)!} />}
           {step.replyUrl !== null && <label>Liên kết bình luận cần trả lời<input type="url" required maxLength={2000} value={step.replyUrl}
             onChange={event => updateStep(index, { replyUrl: event.target.value })} /></label>}
           <label>Nội dung {step.replyTo === null && step.replyUrl === null ? 'bình luận' : 'trả lời'}<textarea rows={3} required maxLength={8000}

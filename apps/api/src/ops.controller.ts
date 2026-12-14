@@ -1,10 +1,10 @@
 import { BadRequestException, Body, ConflictException, Controller, Get, Inject, NotFoundException, Param, ParseUUIDPipe, Patch, Post, Put, Query, Req, Res, StreamableFile } from '@nestjs/common';
 import type { Request, Response } from 'express';
 import { z } from 'zod';
-import { FB_CAPABILITY_MIN_CASES, Q, REVIEW_PUBLISH_CHOICES, SUCCESS } from '@seedingsys/contracts';
+import { CUSTOMER_TOOLS, FB_CAPABILITY_MIN_CASES, Q, REVIEW_PUBLISH_CHOICES, SUCCESS } from '@seedingsys/contracts';
 import { audit, BacklogDispatchError, dispatchBacklogItem, editBacklogCaption, enqueue, freezeSnapshot, listBacklog, movePublication, moveVariant, setControl, SnapshotBlockedError, tx, type Db } from '@seedingsys/db';
 import { facebookPostId, facebookPostLink, facebookUrl, removeAdvertisingLinks, vnDay, type Clock } from '@seedingsys/domain';
-import { Roles, type Principal } from './auth';
+import { AllowCustomerTools, Roles, type Principal } from './auth';
 import type { ObjectStore } from '@seedingsys/storage';
 import { CLOCK, DB, STORE } from './tokens';
 import { Actor, out, parse } from './util';
@@ -50,8 +50,9 @@ export class OpsController {
   }
 
   @Get('me')
+  @AllowCustomerTools(...CUSTOMER_TOOLS)
   me(@Actor() a: Principal) {
-    return { role: a.role, actor: a.actor };
+    return a;
   }
 
   /** Media bytes for the review screen (read-only, from managed storage). */

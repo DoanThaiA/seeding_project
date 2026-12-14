@@ -12,6 +12,8 @@ import type { PersonaDetail, PersonaSummaryRow } from '../personas/types';
 import { PostWorkspace } from './PostWorkspace';
 import { ProfilePicker } from './ProfilePicker';
 import { SourceProfileScan, type SourceProfileScanState } from './SourceProfileScan';
+import { SourceExportForm } from './SourceExportForm';
+import { SourcePostScanForm } from './SourcePostScanForm';
 import type { Listing, PostDetail, Profiles } from './types';
 import styles from './library.module.css';
 
@@ -155,7 +157,7 @@ export default async function LibraryPage({ searchParams }: { searchParams: Prom
         <div className="actions">
           {source && admin && (canScanProfile
             ? <ActionButton className="primary" path={`sources/${source.id}/profile-scan`} disabled={sourceScan?.active}>
-                {sourceScan?.active ? 'Đang quét hồ sơ' : `Quét hồ sơ ${source.code}`}
+                {sourceScan?.active ? 'Đang quét hồ sơ' : sourceScan?.canContinue ? 'Quét tiếp hồ sơ' : `Quét hồ sơ ${source.code}`}
               </ActionButton>
             : source.enabled && source.connector !== 'manual' && <ActionButton path={`sources/${source.id}/poll`}>Quét bài của {source.code}</ActionButton>)}
           {persona?.profileUrl && <a className="btn" href={persona.profileUrl} target="_blank" rel="noreferrer">Mở hồ sơ Facebook</a>}
@@ -163,6 +165,7 @@ export default async function LibraryPage({ searchParams }: { searchParams: Prom
           <Link className="btn" href={{ pathname: '/profile-sync', query: source ? { source: profile.code } : { target: profile.code } }}>Đồng bộ hồ sơ</Link>
         </div>
       </section>
+      {source && admin && canScanProfile && <SourcePostScanForm sourceId={source.id} busy={!!sourceScan?.active} />}
       {source && sourceScan && <SourceProfileScan scan={sourceScan} code={source.code} />}
       {health && <section className="card workflow-stack" aria-labelledby="health">
         {checking && <AutoRefresh seconds={6} />}
@@ -333,8 +336,13 @@ export default async function LibraryPage({ searchParams }: { searchParams: Prom
             <button className="sm" type="submit">Tìm</button>
           </form>
           {!listing.posts.length && <p className="muted">{q ? 'Không tìm thấy bài phù hợp.' : trash ? 'Thùng rác trống.' : 'Profile này chưa có bài trong kho.'}</p>}
+          {source && !trash && canOperate && READABLE.includes(source.connector) && listing.posts.length > 0 &&
+            <SourceExportForm sourceId={source.id} />}
           {listing.posts.map(p => (
-            <Link className={styles.listItem} key={p.id} href={link({ q, page: String(page), post: p.id, trash })}
+            <div className={styles.selectablePost} key={p.id}>
+              {source && !trash && canOperate && READABLE.includes(source.connector) &&
+                <input type="checkbox" name="post" value={p.id} form="fb1-export" aria-label={'Chọn bài: ' + (p.snippet || fmtTime(p.date))} />}
+            <Link className={styles.listItem} href={link({ q, page: String(page), post: p.id, trash })}
               aria-current={detail?.post.id === p.id ? 'page' : undefined}>
               <div><Badge s={p.contentType} /> {p.archivedAt ? <Badge s="CANCELLED" text="Trong thùng rác" /> : <Badge s={p.status} />}</div>
               <strong>{p.snippet || 'Bài không có caption'}</strong>
@@ -342,6 +350,7 @@ export default async function LibraryPage({ searchParams }: { searchParams: Prom
               {p.scanStatus === 'FAILED' && <span className="err">Quét bình luận gián đoạn</span>}
               {p.mediaStatus === 'FAILED' && <span className="err">Thiếu ảnh hoặc video</span>}
             </Link>
+            </div>
           ))}
           {(page > 1 || listing.hasMore) && <nav className={styles.pagination} aria-label="Trang danh sách">
             {page > 1 && <Link href={link({ q, page: String(page - 1), trash })}>Trước</Link>}

@@ -29,3 +29,4 @@ export * from './content-ops';
 export * from './dedup';
 export * from './dispatch-publication';
 export * from './comment-scripts';
+export * from './comment-role-plans';

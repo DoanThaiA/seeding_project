@@ -2,7 +2,7 @@
 
 import { cookies } from 'next/headers';
 import { redirect } from 'next/navigation';
-import { API_URL, COOKIE } from '@/lib/api';
+import { API_URL, COOKIE, sessionHome, type Identity } from '@/lib/api';
 
 export async function login(_prev: { error?: string } | undefined, form: FormData): Promise<{ error?: string }> {
   const token = String(form.get('token') ?? '').trim();
@@ -15,6 +15,7 @@ export async function login(_prev: { error?: string } | undefined, form: FormDat
   }
   if (res.status === 401) return { error: 'Mã truy cập không đúng.' };
   if (!res.ok) return { error: `API trả lỗi ${res.status}.` };
+  const identity = await res.json() as Identity;
   (await cookies()).set(COOKIE, token, {
     httpOnly: true,
     sameSite: 'lax',
@@ -23,7 +24,7 @@ export async function login(_prev: { error?: string } | undefined, form: FormDat
     path: '/',
     maxAge: 60 * 60 * 12,
   });
-  redirect('/');
+  redirect(sessionHome(identity));
 }
 
 export async function logout() {
