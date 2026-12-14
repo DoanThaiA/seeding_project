@@ -673,10 +673,14 @@ export class FbWebSession implements PublishSession {
     // A photo receipt may need its story opened in another tab (up to 8 s) before it counts.
     const deadline = Date.now() + this.opts.stepTimeoutMs + (photoStory ? 8000 : 5000);
     const readbackAt = Date.now() + Math.min(photoStory ? 3500 : 5000, this.opts.stepTimeoutMs / 2);
+    const groupPost = /^\/groups\/[\w.-]+\/(?:posts|permalink)\//.test(post.pathname);
     const isCommentAuthor = (href: string) => {
       if (!URL.canParse(href, current)) return false;
       const url = new URL(href, current);
-      return url.origin === current.origin && profileIdentity(url)?.toLowerCase() === this.checkedIdentity;
+      if (url.origin !== current.origin) return false;
+      // In a group, Facebook links the author to their member page.
+      const memberId = groupPost ? /^\/groups\/[\w.-]+\/user\/(\d+)\/?$/.exec(url.pathname)?.[1] : undefined;
+      return (memberId ?? profileIdentity(url))?.toLowerCase() === this.checkedIdentity;
     };
     let refreshed = false;
     while (Date.now() < deadline) {

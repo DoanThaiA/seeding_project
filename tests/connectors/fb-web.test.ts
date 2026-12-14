@@ -340,6 +340,21 @@ describe.skipIf(!BROWSER)('fb-web connector against the mock Facebook UI', () =>
     });
   });
 
+  it.each(['profile-link', 'wrong-author'] as const)('checks a group member permalink when verifying a comment (%s)', async mode => {
+    const post = mock.addPost({ id: '701', group: 'cong-dong', caption: 'Bài trong nhóm' });
+    mock.commentReceiptMode = mode;
+    const destination = new URL(`/groups/cong-dong/posts/${post.id}`, mock.baseUrl);
+    await withSession(async session => {
+      expect(await session.checkIdentity(target.externalId)).toMatchObject({ ok: true });
+      const receipt = await session.postComment!({ post: destination, text: 'Bình luận trong nhóm' }, async () => {});
+      expect(mock.comments).toHaveLength(1);
+      const commentId = mock.comments[0].id;
+      expect(receipt).toEqual(mode === 'wrong-author' ? null : {
+        externalId: commentId, permalink: `${destination.href}?comment_id=${commentId}`,
+      });
+    });
+  });
+
   it.each([false, true])('confirms a photo comment only when the story links back to that photo (missing: %s)', async omitPhotoAttachment => {
     mock.addPost({ id: '801', photoId: '901', caption: 'Ảnh có bình luận', omitPhotoAttachment, photoReceiptAfterReload: !omitPhotoAttachment });
     const destination = new URL('/photo/?fbid=901', mock.baseUrl);

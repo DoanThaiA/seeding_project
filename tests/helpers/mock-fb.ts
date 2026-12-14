@@ -20,6 +20,7 @@ export interface MockPost {
   structuredReceiptAfterReload?: boolean;
   photoProfileReceipt?: 'attached' | 'unrelated';
   storyAlias?: string;
+  group?: string;
   albumPhotos?: string[];
   reel?: boolean;
   audience: string;
@@ -157,6 +158,7 @@ export class MockFb {
     if (url.pathname === '/reels/create') return send(200, this.home(true));
     const photoViewer = url.pathname === '/photo' || url.pathname === '/photo/';
     const post = this.posts.find(p => url.pathname === (p.reel ? '/reel/' : '/posts/') + p.id ||
+      (p.group && url.pathname === `/groups/${p.group}/posts/${p.id}`) ||
       (photoViewer && p.photoId && url.searchParams.get('fbid') === p.photoId) ||
       (url.pathname === '/permalink.php' && [p.id, p.storyAlias, 'pfbid0Story' + p.id].includes(url.searchParams.get('story_fbid') ?? '')));
     if (post && req.method === 'POST') {
@@ -231,7 +233,9 @@ export class MockFb {
       : this.commentReceiptMode === 'related-post' ? JSON.stringify('/other/posts/pfbidWRONG')
       : this.rotatingPfbid ? JSON.stringify(`/permalink.php?story_fbid=pfbid0Rot${post.id}&id=${this.userId}`)
       : this.pfbidCommentLinks ? JSON.stringify(alternatePath) : 'location.pathname';
-    const authorPath = this.commentReceiptMode === 'wrong-author' ? '/profile.php?id=999' : this.vanity ? `/${this.vanity}` : `/profile.php?id=${this.userId}`;
+    const authorId = this.commentReceiptMode === 'wrong-author' ? '999' : this.userId;
+    const authorPath = post.group ? `/groups/${post.group}/user/${authorId}/`
+      : authorId === this.userId && this.vanity ? `/${this.vanity}` : `/profile.php?id=${authorId}`;
     const preview = post.previewFixture && (photoViewer
       ? `<script type="application/json">${JSON.stringify({ result: { data: {
         id: post.photoId, __typename: 'Photo', owner: { name: 'Hồ sơ thử nghiệm' }, message: post.caption ? { text: post.caption } : null,
