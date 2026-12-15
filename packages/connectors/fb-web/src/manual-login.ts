@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { chromium } from 'playwright-core';
 
 /** Where an installed browser channel usually lives, per platform. */
@@ -34,20 +34,27 @@ export function manualLoginExecutable(opts: { channel?: string; executablePath?:
  * and Facebook then sends the person back to the login page after its security check. Here the
  * person logs in by hand in a normal window; `closed` resolves when they close it.
  */
-export async function openPlainBrowser(executable: string, profileDir: string, url: string):
+export async function openPlainBrowser(executable: string, profileDir: string, url: string, handoffMs = 5000):
   Promise<{ closed: Promise<void>; close: () => Promise<void> }> {
-  mkdirSync(profileDir, { recursive: true });
+  // Chrome does not accept a relative --user-data-dir: it hands the URL to the person's own
+  // running Chrome and exits. Always pass an absolute path, as Playwright does.
+  const dir = resolve(profileDir);
+  mkdirSync(dir, { recursive: true });
   const child = spawn(executable, [
-    `--user-data-dir=${profileDir}`, '--no-first-run', '--no-default-browser-check', '--lang=vi-VN', '--new-window', url,
+    `--user-data-dir=${dir}`, '--no-first-run', '--no-default-browser-check', '--lang=vi-VN', '--new-window', url,
   ], { stdio: 'ignore', windowsHide: false });
-  await new Promise<void>((resolve, reject) => {
-    child.once('spawn', resolve);
-    child.once('error', reject);
+  await new Promise<void>((done, fail) => {
+    child.once('spawn', done);
+    child.once('error', fail);
   });
-  const closed = new Promise<void>(resolve => {
-    if (child.exitCode !== null || child.signalCode !== null) resolve();
-    else child.once('exit', () => resolve());
+  const closed = new Promise<void>(done => {
+    if (child.exitCode !== null || child.signalCode !== null) done();
+    else child.once('exit', () => done());
   });
+  // A browser that exits at once did not open its own window on this profile (it handed off to a
+  // browser already running, or failed). Report that instead of claiming the login window closed.
+  const early = await Promise.race([closed.then(() => true), new Promise<false>(done => setTimeout(() => done(false), handoffMs))]);
+  if (early) throw new Error('Trình duyệt không mở được cửa sổ riêng cho hồ sơ này. Đóng mọi cửa sổ đang dùng hồ sơ đó rồi thử lại.');
   return {
     closed,
     close: async () => {
