@@ -202,6 +202,8 @@ dl.kv dd { margin: 0; word-break: break-word; }
 .workflow-nav small { color: var(--muted); }
 .workflow-steps { display: grid; gap: 10px; padding: 0; margin: 0; list-style: none; }
 .workflow-step { padding: 12px; border: 1px solid var(--line); border-radius: 9px; }
+.hot-post-sources { max-height: 16rem; overflow-y: auto; padding: 8px; }
+.hot-post-sources input { width: auto; }
 .workflow-message, .profile-details-view dd { white-space: pre-wrap; overflow-wrap: anywhere; }
 .profile-details-view dl { display: grid; gap: 4px; margin: 0; }
 .profile-details-view dt { color: var(--muted); }

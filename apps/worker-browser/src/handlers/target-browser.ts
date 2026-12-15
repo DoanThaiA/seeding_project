@@ -1,6 +1,7 @@
 import { FbWebPublishConnector, fbWebOptionsFromEnv } from '@seedingsys/connectors-fb-web';
 import { COMMENT_PREVIEW_KIND, COMMENT_PREVIEW_MS, CommentPostSnapshot, FRIEND_COLLECTION_KIND, GROUP_SEARCH_KIND, GROUP_SEARCH_WAIT_MS,
-  GroupSearchData, Q, TARGET_HEALTH_KIND, TARGET_HEALTH_TEXT, type TargetHealthResult, type TargetHealthState } from '@seedingsys/contracts';
+  GroupSearchData, HOT_POSTS_KIND, HOT_POSTS_WAIT_MS, HotPostResult, HotPostRun, Q,
+  TARGET_HEALTH_KIND, TARGET_HEALTH_TEXT, type TargetHealthResult, type TargetHealthState } from '@seedingsys/contracts';
 import { accountResource, acquireLease, activeKillSwitch, audit, enqueue, json, releaseLease, tx } from '@seedingsys/db';
 import { facebookScriptPost } from '@seedingsys/domain';
 import type { BrowserCtx } from '../ctx';
@@ -21,18 +22,20 @@ export async function handleTargetBrowser(ctx: BrowserCtx, runId: string, nodeId
   const target = run.target;
   const preview = run.kind === COMMENT_PREVIEW_KIND;
   const groupSearch = run.kind === GROUP_SEARCH_KIND;
-  const otherNode = groupSearch && target.profile?.workerNodeId && target.profile.workerNodeId !== nodeId;
+  const hotPosts = run.kind === HOT_POSTS_KIND;
+  const quickSearch = groupSearch || hotPosts;
+  const otherNode = quickSearch && target.profile?.workerNodeId && target.profile.workerNodeId !== nodeId;
   const lease = otherNode ? null : await acquireLease(db, { resource: accountResource(target.id), holder: ctx.workerId, now: clock.now(),
-    ttlMs: groupSearch ? GROUP_SEARCH_WAIT_MS : preview ? COMMENT_PREVIEW_MS : 55 * 60_000 });
+    ttlMs: hotPosts ? HOT_POSTS_WAIT_MS : groupSearch ? GROUP_SEARCH_WAIT_MS : preview ? COMMENT_PREVIEW_MS : 55 * 60_000 });
   try {
-    const waitMs = groupSearch ? GROUP_SEARCH_WAIT_MS : preview ? COMMENT_PREVIEW_MS : 60 * 60_000;
+    const waitMs = hotPosts ? HOT_POSTS_WAIT_MS : groupSearch ? GROUP_SEARCH_WAIT_MS : preview ? COMMENT_PREVIEW_MS : 60 * 60_000;
     if (+clock.now() - +run.createdAt >= waitMs) throw new Error('Yêu cầu đã hết thời gian.');
     if (!lease) {
       await tx(db, async t => {
         const queued = await t.targetBrowserRun.updateMany({ where: { ...where, status: 'RUNNING' },
           data: { status: 'QUEUED', message: otherNode ? 'Đang chờ máy worker giữ hồ sơ Facebook.' : 'Đang chờ phiên trình duyệt xử lý xong lượt trước.' } });
         if (queued.count) await enqueue(t, run.kind === FRIEND_COLLECTION_KIND ? Q.FriendCollection : Q.TargetBrowser,
-          { runId }, { startAfter: new Date(+clock.now() + (groupSearch ? 5000 : 30_000)) });
+          { runId }, { startAfter: new Date(+clock.now() + (quickSearch ? 5000 : 30_000)) });
       });
       return;
     }
@@ -63,6 +66,30 @@ export async function handleTargetBrowser(ctx: BrowserCtx, runId: string, nodeId
         await db.targetBrowserRun.update({ where, data: { status: 'DONE', message: null, results: json({ ...query, groups }) } });
       } finally {
         await withTimeout(session.close(), 10_000, 'đóng phiên tìm group').catch(() => undefined);
+      }
+      return;
+    }
+    if (hotPosts) {
+      const data = HotPostRun.parse(run.results);
+      if (!target.profile || !target.enabled || target.externalId !== data.targetExternalId ||
+        await activeKillSwitch(db, { targetId: target.id, connector: target.connector })) {
+        throw new Error('Hồ sơ Facebook đã thay đổi hoặc đang tạm dừng.');
+      }
+      const remaining = () => waitMs - (+clock.now() - +run.createdAt);
+      if (remaining() <= 0) throw new Error('Lượt tìm đã hết thời gian.');
+      const session = await withTimeout(ctx.registry.publisher(target.connector).openSession({ ...target, profileDir: target.profile.profileDir }),
+        Math.min(35_000, remaining()), 'mở hồ sơ tìm bài', late => late.close());
+      try {
+        if (remaining() <= 0) throw new Error('Lượt tìm đã hết thời gian.');
+        const result = await withTimeout((async () => {
+          if (!session.findHotPosts || !(await session.checkIdentity(target.externalId)).ok) {
+            throw new Error('Hồ sơ B cần đăng nhập đúng tài khoản Facebook.');
+          }
+          return HotPostResult.parse(await session.findHotPosts(data.query, clock.now()));
+        })(), Math.min(165_000, remaining()), 'tìm bài Facebook');
+        await db.targetBrowserRun.update({ where, data: { status: 'DONE', message: null, results: json({ ...data, result }) } });
+      } finally {
+        await withTimeout(session.close(), 10_000, 'đóng phiên tìm bài').catch(() => undefined);
       }
       return;
     }

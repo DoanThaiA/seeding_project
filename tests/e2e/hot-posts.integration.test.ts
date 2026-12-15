@@ -1,0 +1,109 @@
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterAll, beforeAll, describe, expect, inject, it } from 'vitest';
+import { loadConfig } from '@seedingsys/config';
+import { FbWebPublishConnector } from '@seedingsys/connectors-fb-web';
+import { Q } from '@seedingsys/contracts';
+import { CommentPreviewsController } from '../../apps/api/src/comment-previews.controller';
+import { HotPostsController } from '../../apps/api/src/hot-posts.controller';
+import { handleTargetBrowser } from '../../apps/worker-browser/src/handlers/target-browser';
+import { createHarness } from '../helpers/harness';
+
+const executablePath = ['C:/Program Files/Google/Chrome/Application/chrome.exe',
+  'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe', '/usr/bin/google-chrome', '/usr/bin/chromium'].find(existsSync);
+const fb = 'https://www.facebook.com';
+const group = '/groups/ca-phe/';
+const privateGroup = '/groups/noi-bo/';
+const fanpage = '/ca.phe';
+const hot = `${group}posts/101/`;
+const caption = 'Cà phê Đà Nẵng cuối tuần';
+
+function article(href: string, text: string, stats = '', date = '2026-12-14T04:00:00Z') {
+  return `<article><h3><a href="${fanpage}">Cà Phê</a></h3><a href="${href}"><time datetime="${date}">Hôm qua</time></a>
+    <p data-ad-preview="message">${text}</p>${stats}</article>`;
+}
+
+describe.skipIf(!executablePath)('hot posts for comment scripts', () => {
+  const writes: string[] = [];
+  const server = createServer((req, res) => {
+    const url = new URL(req.url ?? '/', 'http://localhost');
+    if (req.method !== 'GET') { writes.push(url.pathname); res.writeHead(405).end(); return; }
+    if (url.pathname === '/me') { res.writeHead(302, { Location: '/profile.php?id=12345' }); res.end(); return; }
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    if (url.pathname === '/search/pages/') {
+      res.end(`<main><a href="${fanpage}?ref=search">Cà Phê</a><a href="https://example.test/ca.phe">Link ngoài</a></main>`);
+    } else if (url.pathname === '/search/groups/') {
+      res.end(`<main><section><a href="${group}">Hội Cà Phê</a><p>Nhóm công khai</p></section>
+        <section><a href="${privateGroup}">Nhóm nội bộ</a><p>Nhóm riêng tư</p></section></main>`);
+    } else if (url.pathname === group) {
+      res.end(`<main><h1>Hội Cà Phê</h1><p>Nhóm công khai</p><div role="feed">
+        ${article(`${hot}?tracking=123`, caption, '<span aria-label="Tất cả cảm xúc: 1,2K"></span><span>25 bình luận</span><span>10 lượt chia sẻ</span>')}
+        ${article(`${group}permalink/101/`, caption, '<span>10 cảm xúc</span>')}
+        ${article(`${group}posts/102/`, 'Bài không khớp', '<span>999 bình luận</span>')}
+        ${article(`${group}posts/103/`, caption, '<span>999 bình luận</span>', '2026-11-14T04:00:00Z')}
+        ${article(`${group}posts/104/?comment_id=44`, caption, '<span>999 bình luận</span>')}
+      </div></main>`);
+    } else if (url.pathname === fanpage) {
+      res.end(`<main><h1>Cà Phê</h1><p>Trang · Quán cà phê</p>
+        ${article(`${fanpage}/posts/201`, caption, '<span>500 reactions</span>')}
+        ${article('/de-xuat/posts/202', caption, '<span>9.000 reactions</span>')}
+      </main>`);
+    } else if (url.pathname === privateGroup) {
+      res.end(`<main><h1>Nội bộ</h1><p>Nhóm riêng tư</p>${article(`${privateGroup}posts/303/`, caption, '<span>9999 cảm xúc</span>')}</main>`);
+    } else if (url.pathname === hot) {
+      res.end(`<main>${article(hot, caption)}</main>`);
+    } else res.end('<main><h1>Hồ sơ B</h1></main>');
+  });
+
+  beforeAll(async () => {
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  });
+  afterAll(async () => {
+    await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+  });
+
+  it('finds public sources, filters and ranks their posts, and prepares the selected post for commenting', async () => {
+    const harness = await createHarness({ codes: [1], start: '2026-12-15T04:00:00Z' });
+    const profileRoot = mkdtempSync(join(tmpdir(), 'hot-posts-fixture-'));
+    try {
+      const targetId = harness.ids.targets.B1;
+      await harness.db.targetAccount.update({ where: { id: targetId }, data: { connector: 'fb-web', externalId: '12345' } });
+      const nodeId = (await harness.db.workerNode.findFirstOrThrow()).id;
+      harness.browser.registry.addPublisher(new FbWebPublishConnector({
+        baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, profilesRoot: profileRoot, headless: true,
+        executablePath, enabledFormats: ['TEXT'], stepTimeoutMs: 4000, uploadTimeoutMs: 10_000, verifyMode: 'caption',
+      }));
+      const api = new HotPostsController(harness.db, harness.clock);
+      const sourceRun = await api.create({ targetId, query: { action: 'sources', keyword: 'cà phê' } });
+      await handleTargetBrowser(harness.browser, sourceRun.id, nodeId, 0);
+      expect(await api.get(sourceRun.id)).toMatchObject({ status: 'DONE', result: { action: 'sources', warnings: [], sources: [
+        { kind: 'page', url: fb + fanpage }, { kind: 'group', url: fb + group },
+      ] } });
+
+      const input = { targetId, query: { action: 'posts', keyword: 'ca phe da nang', days: 7,
+        sources: [fb + fanpage, fb + group, fb + privateGroup, 'https://m.facebook.com/groups/CA-PHE/about'] } };
+      await expect(api.create({ ...input, query: { ...input.query, sources: ['https://example.test/fb'] } })).rejects.toThrow('liên kết');
+      const [first, duplicate] = await Promise.all([api.create(input), api.create(input)]);
+      expect(duplicate.id).toBe(first.id);
+      expect(await harness.db.outboxEvent.count({ where: { queue: Q.TargetBrowser } })).toBe(2);
+      await handleTargetBrowser(harness.browser, first.id, nodeId, 0);
+      const result = await api.get(first.id);
+      expect(result).toMatchObject({ status: 'DONE', result: { action: 'posts', warnings: [expect.stringContaining('nhóm công khai')], posts: [
+        { url: fb + hot, caption, reactions: 1200, comments: 25, shares: 10, score: 1280 },
+        { url: `${fb}${fanpage}/posts/201`, reactions: 500, comments: null, shares: null, score: 500 },
+      ] } });
+      if (result.result?.action !== 'posts') throw new Error('Missing scanned posts');
+      const preview = new CommentPreviewsController(harness.db, harness.clock, loadConfig({ DATABASE_URL: inject('pgAdminUrl') }));
+      const run = await preview.create({ targetId, postUrl: result.result.posts[0].url });
+      await handleTargetBrowser(harness.browser, run.id, nodeId, 0);
+      expect(await preview.get(run.id)).toMatchObject({ status: 'DONE', post: { url: fb + hot, caption } });
+      expect(writes).toEqual([]);
+    } finally {
+      await harness.close();
+      if (profileRoot.startsWith(join(tmpdir(), 'hot-posts-fixture-'))) rmSync(profileRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
+  });
+});

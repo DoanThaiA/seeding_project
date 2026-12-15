@@ -1,13 +1,15 @@
 'use client';
 
 import { PERSONA_GENDER_TEXT } from '@seedingsys/contracts';
+import type { HotPostResult } from '@seedingsys/contracts';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { ActionButton, bff, useSubmit } from '@/components/client';
 import type { PersonaDetail, PersonaSummary } from '@/app/(app)/personas/types';
 import { PostContent, useCommentJob, type GeneratedDraft, type PostSnapshot } from './PostPreparation';
+import { HotPostFinder } from './HotPostFinder';
 
 type Status = 'DRAFT' | 'QUEUED' | 'SENDING' | 'FAILED' | 'UNKNOWN' | 'POSTED';
 type StepInput = { targetId: string; text: string; replyTo: number | null; replyUrl: string | null };
@@ -71,11 +73,30 @@ export function ScriptEditor({ script, targets, defaultTargetId, showPersonaCont
   const [request, setRequest] = useState('');
   const readJob = useCommentJob<PostSnapshot>();
   const aiJob = useCommentJob<GeneratedDraft>();
+  const searchJob = useCommentJob<HotPostResult>();
+  const previewForm = useRef<HTMLFormElement>(null);
   const [generated, setGenerated] = useState(false);
-  const busy = readJob.pending || aiJob.pending || submit.pending;
+  const editingBusy = readJob.pending || aiJob.pending || submit.pending;
+  const busy = editingBusy || searchJob.pending;
   const canDraft = !!post || (!!script && script.postUrl === draft.postUrl);
   const byId = new Map(targets.map(target => [target.id, target]));
   const save = (value: Draft) => { setDraft(value); setDirty(true); };
+  const selectPost = (postUrl: string) => {
+    setPost(postUrl === script?.postUrl ? script.postSnapshot : null);
+    readJob.clearError();
+    aiJob.clearError();
+    setGenerated(false);
+    save({ ...draft, postUrl });
+  };
+  const loadPost = async (postUrl: string) => {
+    setGenerated(false);
+    aiJob.clearError();
+    const result = await readJob.run('comment-scripts/post-previews', { postUrl, targetId: reader });
+    if (result) {
+      setPost(result);
+      setDirty(true);
+    }
+  };
   const updateStep = (position: number, values: Partial<StepInput>) => save({ ...draft,
     steps: draft.steps.map((step, index) => index === position ? { ...step, ...values } : step) });
   const append = (replyTo: number | null) => {
@@ -87,29 +108,20 @@ export function ScriptEditor({ script, targets, defaultTargetId, showPersonaCont
   })) });
   return <section className="card workflow-stack">
     <h2>{script ? 'Sửa bản nháp' : 'Kịch bản mới'}</h2>
-    <form className="workflow-form" onSubmit={async event => {
-      event.preventDefault();
-      setGenerated(false);
-      aiJob.clearError();
-      const result = await readJob.run('comment-scripts/post-previews', { postUrl: draft.postUrl, targetId: reader });
-      if (result) {
-        setPost(result);
-        setDirty(true);
-      }
-    }}>
-      <label>Liên kết bài Facebook<input type="url" required maxLength={2000} value={draft.postUrl} disabled={busy}
-        onChange={event => {
-          const postUrl = event.target.value;
-          setPost(postUrl === script?.postUrl ? script.postSnapshot : null);
-          readJob.clearError();
-          aiJob.clearError();
-          setGenerated(false);
-          save({ ...draft, postUrl });
-        }} placeholder="https://www.facebook.com/…" /></label>
-      <label>Tài khoản B dùng để xem bài<select required value={reader} disabled={busy} onChange={event => setReader(event.target.value)}>
+    <div className="workflow-form">
+      <label>Tài khoản B dùng để tìm và xem bài<select value={reader} disabled={busy} onChange={event => setReader(event.target.value)}>
         <option value="">Chọn tài khoản B</option>
         {targets.filter(target => target.canComment).map(target => <option key={target.id} value={target.id}>{target.code} · {target.name}</option>)}
       </select></label>
+    </div>
+    <HotPostFinder reader={byId.get(reader)?.canComment ? reader : ''} disabled={editingBusy} job={searchJob} postUrl={draft.postUrl}
+      onChoose={url => { selectPost(url); previewForm.current?.focus(); void loadPost(url); }} />
+    <form className="workflow-form" ref={previewForm} tabIndex={-1} aria-label="Lấy nội dung bài Facebook" onSubmit={event => {
+      event.preventDefault();
+      void loadPost(draft.postUrl);
+    }}>
+      <label>Liên kết bài Facebook<input type="url" required maxLength={2000} value={draft.postUrl} disabled={busy}
+        onChange={event => selectPost(event.target.value)} placeholder="https://www.facebook.com/…" /></label>
       <div className="actions"><button type="submit" className={post ? '' : 'primary'} disabled={busy || !byId.get(reader)?.canComment}>
         {readJob.pending ? 'Đang lấy bài viết…' : post ? 'Lấy lại bài viết' : 'Lấy bài viết'}
       </button></div>
