@@ -1,6 +1,8 @@
+import { randomUUID } from 'node:crypto';
 import { BadRequestException, Body, ConflictException, Controller, Get, Inject, NotFoundException, Param, ParseUUIDPipe, Post } from '@nestjs/common';
 import { GROUP_POST_ATTEMPT_MS, GROUP_POST_KIND, GROUP_POST_WAIT_MS, GroupPostConfirmation, GroupPostData, GroupPostInput, Q,
-  GROUP_SEARCH_KIND, GROUP_SEARCH_WAIT_MS, GroupSearchData, GroupSearchInput, groupPostActive, type GroupPostRun,
+  GROUP_SEARCH_KIND, GROUP_SEARCH_WAIT_MS, GroupSearchData, GroupSearchInput, groupPostActive, groupPostNeedsVerification,
+  groupPostVerificationActive, type GroupPostRun,
   type GroupSearchRun } from '@seedingsys/contracts';
 import { activeKillSwitch, audit, enqueue, json, tx, type Db } from '@seedingsys/db';
 import { facebookGroupPostLink, facebookGroupUrl, type Clock } from '@seedingsys/domain';
@@ -29,13 +31,14 @@ export class GroupPostsController {
     const now = this.clock.now();
     const runs: GroupPostRun[] = rows.map(row => {
       let { status, message } = row;
-      const { permalink, text } = GroupPostData.parse(row.results);
+      const { permalink, text, verification } = GroupPostData.parse(row.results);
       if (expiredRun(row, now)) {
         message = status === 'COMMITTING' ? 'Mở group trên Facebook để kiểm tra kết quả trước khi gửi lại.' : 'Lượt đăng đã hết thời gian chờ.';
         status = status === 'COMMITTING' ? 'UNKNOWN' : 'FAILED';
       }
       const excerpt = text.length > 160 ? `${text.slice(0, 160)}…` : text;
-      return { id: row.id, groupUrl: row.profileUrl!, status, message, permalink, excerpt,
+      const checking = groupPostNeedsVerification(status) && groupPostVerificationActive(verification, now);
+      return { id: row.id, groupUrl: row.profileUrl!, status, message, permalink, excerpt, checking,
         createdAt: row.createdAt.toISOString(), target: row.target };
     });
     return { targets, runs };
@@ -58,7 +61,7 @@ export class GroupPostsController {
       if (input.status === 'POSTED' && (!link || link.group.href !== run.profileUrl)) {
         throw new BadRequestException('Dán liên kết trực tiếp của bài viết trong đúng group đã chọn.');
       }
-      const results = GroupPostData.parse(run.results);
+      const { verification: _verification, ...results } = GroupPostData.parse(run.results);
       const message = input.status === 'FAILED' ? 'Đã kiểm tra trên Facebook và xác nhận bài chưa đăng.'
         : input.status === 'POSTED' ? 'Đã đối chiếu bài đăng trên Facebook.' : 'Đã xác nhận bài đang chờ quản trị viên duyệt.';
       const saved = await t.targetBrowserRun.updateMany({ where: { ...where, status: run.status }, data: {
@@ -68,6 +71,34 @@ export class GroupPostsController {
       await audit(t, { entityType: 'target', entityId: run.targetId, action: 'group_post_confirmed',
         actor: actor.actor, at: now, data: { runId: id, status: input.status, permalink: link?.url.href ?? null } });
       return { status: input.status };
+    });
+  }
+
+  @Post(':id/verify')
+  async verify(@Param('id', ParseUUIDPipe) id: string) {
+    return tx(this.db, async t => {
+      await t.$queryRaw`SELECT id FROM target_browser_runs WHERE id = ${id}::uuid FOR UPDATE`;
+      const where = { id, kind: GROUP_POST_KIND };
+      const run = await t.targetBrowserRun.findFirst({ where, include: { target: { include: { profile: true } } } });
+      if (!run) throw new NotFoundException('Không tìm thấy lượt đăng.');
+      const now = this.clock.now();
+      const interrupted = run.status === 'COMMITTING' && expiredRun(run, now);
+      if (!groupPostNeedsVerification(run.status) && !interrupted) {
+        throw new ConflictException('Lượt đăng này hiện không cần kiểm tra lại.');
+      }
+      const data = GroupPostData.parse(run.results);
+      if (!run.target.enabled || !run.target.profile || run.target.connector !== 'fb-web' || data.targetExternalId !== run.target.externalId) {
+        throw new ConflictException('Hồ sơ Facebook đã thay đổi hoặc đang tạm dừng.');
+      }
+      if (groupPostVerificationActive(data.verification, now)) return { checking: true };
+      const verification = { id: randomUUID(), requestedAt: now.toISOString() };
+      await t.targetBrowserRun.updateMany({ where, data: {
+        status: interrupted ? 'UNKNOWN' : run.status,
+        message: 'Đang chờ worker kiểm tra bài trên Facebook.',
+        results: json({ ...data, verification }),
+      } });
+      await enqueue(t, Q.GroupPost, { runId: id, verificationId: verification.id });
+      return { checking: true };
     });
   }
 

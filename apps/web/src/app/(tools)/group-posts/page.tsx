@@ -1,15 +1,15 @@
 import { redirect } from 'next/navigation';
-import { groupPostActive, type GroupPostRun } from '@seedingsys/contracts';
+import { groupPostActive, groupPostNeedsVerification, type GroupPostRun } from '@seedingsys/contracts';
 import { AutoRefresh } from '@/components/client';
 import { Badge, Empty, Head } from '@/components/ui';
 import { apiGet, can, getToolSession } from '@/lib/api';
 import { fmtTime } from '@/lib/format';
-import { GroupPostConfirmationForm } from './GroupPostConfirmationForm';
+import { GroupPostConfirmationForm, GroupPostVerifyButton } from './GroupPostConfirmationForm';
 import { GroupPostForm } from './GroupPostForm';
 
 const statusLabels: Record<string, string> = {
   QUEUED: 'Đang chờ', RUNNING: 'Đang mở group', COMMITTING: 'Đang gửi lên Facebook',
-  POSTED: 'Đã đăng', PENDING_APPROVAL: 'Chờ quản trị viên duyệt', UNKNOWN: 'Cần đối chiếu', FAILED: 'Chưa đăng',
+  POSTED: 'Đã đăng', PENDING_APPROVAL: 'Chờ duyệt', UNKNOWN: 'Cần đối chiếu', FAILED: 'Chưa đăng',
 };
 
 export default async function GroupPostsPage() {
@@ -24,7 +24,7 @@ export default async function GroupPostsPage() {
       <GroupPostForm targets={targets} />
       <section className="card">
         <h2>Lượt đăng gần đây</h2>
-        {runs.some(run => groupPostActive(run.status)) && <AutoRefresh seconds={4} />}
+        {runs.some(run => groupPostActive(run.status) || run.checking) && <AutoRefresh seconds={4} />}
         {runs.length ? <div className="tw"><table>
           <thead><tr><th scope="col">Group</th><th scope="col">Trạng thái</th></tr></thead>
           <tbody>{runs.map(run => <tr key={run.id}>
@@ -37,8 +37,13 @@ export default async function GroupPostsPage() {
               <Badge s={run.status === 'PENDING_APPROVAL' ? 'UNKNOWN' : run.status} text={statusLabels[run.status]} />
               {run.message && <div className="muted">{run.message}</div>}
               {run.permalink && <div><a href={run.permalink} target="_blank" rel="noreferrer">Xem bài trên Facebook</a></div>}
-              {(run.status === 'UNKNOWN' || run.status === 'PENDING_APPROVAL') &&
-                <GroupPostConfirmationForm key={run.status} id={run.id} pendingApproval={run.status === 'PENDING_APPROVAL'} />}
+              {groupPostNeedsVerification(run.status) && <>
+                <div className="actions">
+                  <GroupPostVerifyButton id={run.id} checking={!!run.checking} />
+                  <a href={new URL('my_pending_content/', run.groupUrl).href} target="_blank" rel="noreferrer">Bài chờ duyệt</a>
+                </div>
+                <GroupPostConfirmationForm key={run.status} id={run.id} pendingApproval={run.status === 'PENDING_APPROVAL'} />
+              </>}
             </td>
           </tr>)}</tbody>
         </table></div> : <Empty>Chưa có lượt đăng nào.</Empty>}

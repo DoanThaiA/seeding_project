@@ -5,10 +5,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { GroupPostsController } from '../../apps/api/src/group-posts.controller';
-import { handleGroupPost } from '../../apps/worker-browser/src/handlers/group-post';
+import { handleGroupPost, handleGroupPostVerification } from '../../apps/worker-browser/src/handlers/group-post';
 import { handleTargetBrowser } from '../../apps/worker-browser/src/handlers/target-browser';
 import { FbWebPublishConnector } from '@seedingsys/connectors-fb-web';
-import { GROUP_POST_KIND, Q } from '@seedingsys/contracts';
+import { GROUP_POST_KIND, GROUP_POST_VERIFY_WAIT_MS, GroupPostData, Q } from '@seedingsys/contracts';
 import { accountResource, acquireLease, releaseLease, setControl } from '@seedingsys/db';
 import { createHarness, type Harness } from '../helpers/harness';
 
@@ -16,6 +16,8 @@ const executablePath = ['C:/Program Files/Google/Chrome/Application/chrome.exe',
   'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe', '/usr/bin/google-chrome', '/usr/bin/chromium'].find(existsSync);
 const actor = { role: 'operator', actor: 'group-post-test' } as const;
 const groupUrl = (name: string) => `https://www.facebook.com/groups/${name}/`;
+const escapeHtml = (text: string) => text.replace(/[&<>"']/g,
+  c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
 
 describe.skipIf(!executablePath)('public Facebook group publishing', () => {
   let harness: Harness;
@@ -24,6 +26,7 @@ describe.skipIf(!executablePath)('public Facebook group publishing', () => {
   let nodeId: string;
   let profileRoot: string;
   const sent: Array<{ group: string; text: string }> = [];
+  const approved: Array<{ group: string; id: string; text: string; at: Date; author?: string; linkGroup?: string; collapsed?: boolean }> = [];
   const searches: string[] = [];
   const server = createServer(async (req, res) => {
     if (req.url === '/me') { res.writeHead(302, { Location: '/profile.php?id=12345' }); res.end(); return; }
@@ -47,12 +50,25 @@ describe.skipIf(!executablePath)('public Facebook group publishing', () => {
     if (req.method === 'POST') {
       const chunks: Buffer[] = [];
       for await (const chunk of req) chunks.push(chunk);
-      sent.push({ group, text: Buffer.concat(chunks).toString('utf8') });
+      const text = Buffer.concat(chunks).toString('utf8');
+      sent.push({ group, text });
+      if (group === 'silent_success') approved.push({ group, id: '463', text, at: new Date(), collapsed: true });
       res.end('ok');
       return;
     }
     if (group === 'redirect') { res.writeHead(302, { Location: '/groups/public/' }); res.end(); return; }
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    if (url.pathname.replace(/\/$/, '').endsWith('/my_posted_content')) {
+      const cards = approved.filter(p => p.group === group).map(p => `
+        <section><header><a href="/groups/${p.group}/user/${p.author ?? '12345'}/">Tác giả</a>
+          <a href="/groups/${p.linkGroup ?? p.group}/posts/${p.id}/?tracking=verified">
+            <time datetime="${p.at.toISOString()}">Vừa xong</time></a></header>
+          <div data-ad-rendering-role="story_message" style="white-space: pre-wrap" data-caption="${escapeHtml(p.text)}"
+            >${escapeHtml(p.collapsed ? p.text.slice(0, 55) + '… ' : p.text)}${p.collapsed
+              ? '<button onclick="this.parentElement.textContent=this.parentElement.dataset.caption">Xem thêm</button>' : ''}</div></section>`).join('');
+      res.end('<main><h1>Nội dung của bạn</h1>' + (cards || '<p>Chưa có bài đã đăng</p>') + '</main>');
+      return;
+    }
     if (group === 'identity_required') {
       res.end(`<!doctype html><main><p>Nhóm công khai</p>
         <button onclick="document.querySelector('dialog').showModal()">Bạn viết gì đi...</button>
@@ -67,7 +83,8 @@ describe.skipIf(!executablePath)('public Facebook group publishing', () => {
       <script>async function submit() {
         await fetch(location.pathname, { method:'POST', body: document.querySelector('[role=textbox]').innerText });
         document.querySelector('dialog').close();
-        document.querySelector('#receipt').innerHTML = ${JSON.stringify(group === 'pending' ? 'Bài viết của bạn đang chờ phê duyệt'
+        document.querySelector('#receipt').innerHTML = ${JSON.stringify(group === 'pending' ? 'Bài viết của bạn đang chờ quản trị viên phê duyệt'
+          : group === 'silent_success' ? ''
           : `<a href="/groups/${group === 'unknown' ? 'different' : group}/posts/123/">Xem bài viết</a>`)};
       }</script>`);
   });
@@ -80,6 +97,7 @@ describe.skipIf(!executablePath)('public Facebook group publishing', () => {
   });
   beforeEach(async () => {
     sent.length = 0;
+    approved.length = 0;
     searches.length = 0;
     harness = await createHarness({ codes: [1] });
     api = new GroupPostsController(harness.db, harness.clock);
@@ -138,15 +156,63 @@ describe.skipIf(!executablePath)('public Facebook group publishing', () => {
     await handleGroupPost(harness.browser, run.id, nodeId, 1);
     await handleGroupPost(harness.browser, run.id, nodeId, 2);
     expect(sent).toHaveLength(1);
-    expect((await api.list()).runs[0]).toMatchObject({ status: 'UNKNOWN' });
+    expect((await api.list()).runs[0]).toMatchObject({ status: 'PENDING_APPROVAL', message: expect.stringContaining('Chưa có liên kết') });
     await expect(api.confirm(run.id, { status: 'POSTED', permalink: groupUrl('other') + 'posts/123/' }, actor)).rejects.toThrow(/đúng group/);
-    await expect(api.confirm(run.id, { status: 'PENDING_APPROVAL' }, actor)).resolves.toEqual({ status: 'PENDING_APPROVAL' });
+    await expect(api.confirm(run.id, { status: 'PENDING_APPROVAL' }, actor)).rejects.toThrow(/đổi trạng thái/);
     await expect(api.confirm(run.id, { status: 'POSTED', permalink: groupUrl('unknown') + 'permalink/123/?ref=share' }, actor))
       .resolves.toEqual({ status: 'POSTED' });
     expect((await api.list()).runs[0]).toMatchObject({ status: 'POSTED', permalink: groupUrl('unknown') + 'permalink/123/' });
     await expect(api.confirm(run.id, { status: 'FAILED' }, actor)).rejects.toThrow(/đổi trạng thái/);
     await handleGroupPost(harness.browser, run.id, nodeId, 3);
     expect(sent).toHaveLength(1);
+  });
+
+  it('reads the just-published post from the approved list when Facebook omits a confirmation link', async () => {
+    const text = 'Nguyên văn bài dùng để xác nhận ở mục Đã đăng, có phần dài hơn đoạn Facebook thu gọn.\nDòng hai.';
+    await api.start({ targetId, requestId: 'e'.repeat(32), text, groupUrls: [groupUrl('silent_success')] }, actor);
+    const [run] = (await api.list()).runs;
+    await handleGroupPost(harness.browser, run.id, nodeId, 0);
+    expect((await api.list()).runs[0]).toMatchObject({ status: 'POSTED', permalink: groupUrl('silent_success') + 'posts/463/' });
+    expect(sent).toEqual([{ group: 'silent_success', text }]);
+  });
+
+  it('rechecks a pending post, ignores stale and unrelated receipts, and saves the approved link without posting again', async () => {
+    const text = 'Một bài đã gửi, Facebook duyệt sau. Nội dung phải khớp nguyên văn trước khi lưu đúng liên kết.';
+    await api.start({ targetId, requestId: 'f'.repeat(32), text, groupUrls: [groupUrl('pending')] }, actor);
+    const [run] = (await api.list()).runs;
+    await handleGroupPost(harness.browser, run.id, nodeId, 0);
+    const verify = async () => {
+      await api.verify(run.id);
+      const row = await harness.db.targetBrowserRun.findUniqueOrThrow({ where: { id: run.id } });
+      const { verification } = GroupPostData.parse(row.results);
+      expect(verification).toBeDefined();
+      return verification!.id;
+    };
+    const first = await verify();
+    expect(await verify()).toBe(first);
+    expect(await harness.db.outboxEvent.count({ where: { queue: Q.GroupPost } })).toBe(2);
+    expect((await api.list()).runs[0]).toMatchObject({ status: 'PENDING_APPROVAL', checking: true });
+    const at = harness.clock.now();
+    approved.push(
+      { group: 'pending', id: '520', at, text, author: '54321' },
+      { group: 'pending', id: '521', at, text, linkGroup: 'other' },
+      { group: 'pending', id: '522', at: new Date(+at - 10 * 60_000), text },
+      { group: 'pending', id: '523', at, text: text + ' Nội dung khác.' },
+    );
+    await handleGroupPostVerification(harness.browser, run.id, first, nodeId, 0);
+    expect((await api.list()).runs[0]).toMatchObject({ status: 'PENDING_APPROVAL', checking: false, permalink: undefined });
+    harness.advance(GROUP_POST_VERIFY_WAIT_MS);
+    const second = await verify();
+    approved.push({ group: 'pending', id: '567', at, text, collapsed: true },
+      { group: 'pending', id: '568', at, text });
+    await handleGroupPostVerification(harness.browser, run.id, first, nodeId, 0);
+    expect((await api.list()).runs[0]).toMatchObject({ status: 'PENDING_APPROVAL', checking: true });
+    await handleGroupPostVerification(harness.browser, run.id, second, nodeId, 0);
+    expect((await api.list()).runs[0]).toMatchObject({ status: 'PENDING_APPROVAL', checking: false, permalink: undefined });
+    approved.pop();
+    await handleGroupPostVerification(harness.browser, run.id, await verify(), nodeId, 0);
+    expect((await api.list()).runs[0]).toMatchObject({ status: 'POSTED', checking: false, permalink: groupUrl('pending') + 'posts/567/' });
+    expect(sent).toEqual([{ group: 'pending', text }]);
   });
 
   it('honors a pause applied after enqueue and recovers an interrupted commit without posting', async () => {

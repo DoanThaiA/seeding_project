@@ -6,6 +6,8 @@ export const GROUP_POST_MAX_TEXT = 10_000;
 export const GROUP_POST_WAIT_MS = 30 * 60_000;
 export const GROUP_POST_ATTEMPT_MS = 3 * 60_000;
 export const GROUP_POST_RETRIES = 60;
+export const GROUP_POST_VERIFY_WAIT_MS = 5 * 60_000;
+export const GROUP_POST_VERIFY_ATTEMPT_MS = 90_000;
 export const GROUP_SEARCH_KIND = 'group-search';
 export const GROUP_SEARCH_WAIT_MS = 4 * 60_000;
 export const GROUP_SEARCH_MAX_KEYWORD = 120;
@@ -21,6 +23,8 @@ export const GroupPostInput = z.object({
 export const GroupPostData = GroupPostInput.pick({ requestId: true, text: true }).extend({
   targetExternalId: z.string(),
   permalink: z.string().optional(),
+  submittedAt: z.string().datetime().optional(),
+  verification: z.object({ id: z.string().uuid(), requestedAt: z.string().datetime() }).optional(),
 });
 
 export const GroupPostConfirmation = z.discriminatedUnion('status', [
@@ -48,7 +52,7 @@ export interface GroupSearchRun {
   groups: GroupSearchResult[];
 }
 
-export type GroupPostReceipt = { status: 'POSTED'; permalink: string } | { status: 'PENDING_APPROVAL' | 'UNKNOWN' };
+export type GroupPostReceipt = { status: 'POSTED'; permalink: string } | { status: 'PENDING_APPROVAL'; approvalConfirmed: boolean };
 
 export interface GroupPostRun {
   id: string;
@@ -57,8 +61,12 @@ export interface GroupPostRun {
   status: string;
   message: string | null;
   permalink?: string;
+  checking?: boolean;
   createdAt: string;
   target: { code: string; name: string };
 }
 
 export const groupPostActive = (status: string) => ['QUEUED', 'RUNNING', 'COMMITTING'].includes(status);
+export const groupPostNeedsVerification = (status: string) => status === 'UNKNOWN' || status === 'PENDING_APPROVAL';
+export const groupPostVerificationActive = (verification: { requestedAt: string } | undefined, now: Date) =>
+  !!verification && +now < Date.parse(verification.requestedAt) + GROUP_POST_VERIFY_WAIT_MS;

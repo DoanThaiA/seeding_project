@@ -3,6 +3,17 @@
 import { useState } from 'react';
 import { bff, useSubmit } from '@/components/client';
 
+export function GroupPostVerifyButton({ id, checking }: { id: string; checking: boolean }) {
+  const submit = useSubmit();
+  return <>
+    <button type="button" className="sm" disabled={checking || submit.pending}
+      onClick={() => submit.run(() => bff('POST', `group-posts/${id}/verify`))}>
+      {checking || submit.pending ? 'Đang kiểm tra…' : 'Kiểm tra lại trên Facebook'}
+    </button>
+    {submit.error && <p className="err" role="alert">{submit.error}</p>}
+  </>;
+}
+
 export function GroupPostConfirmationForm({ id, pendingApproval }: { id: string; pendingApproval: boolean }) {
   const submit = useSubmit();
   const [status, setStatus] = useState('');

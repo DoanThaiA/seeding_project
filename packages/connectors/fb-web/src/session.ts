@@ -22,6 +22,7 @@ import type { FbWebOptions } from './config';
 import { AUDIENCE_LABEL, CHECKPOINT_TEXT, PROCESSING_TEXT, URLS, sel } from './selectors';
 import { scanFriends, type FriendProfile } from './friends';
 import { postToGroup } from './group-post';
+import { findPublishedGroupPost } from './group-post-receipt';
 import { findPublicGroups } from './group-search';
 import { parseViTime } from './vi-time';
 import { readArtworkHeader, readOwnedPhoto, uploadProfilePhoto } from './profile-artwork';
@@ -296,6 +297,12 @@ export class FbWebSession implements PublishSession {
     const identity = this.checkedIdentity;
     if (!identity) throw new ConnectorError('WRONG_IDENTITY', 'Cần xác minh hồ sơ Facebook trước khi đăng vào group.');
     return postToGroup(this.page, this.opts.baseUrl, group, text, identity, () => this.requireFacebookSession(), beforeSubmit);
+  }
+
+  async findPublishedGroupPost({ group, text, from, to }: Parameters<NonNullable<PublishSession['findPublishedGroupPost']>>[0]) {
+    const identity = this.checkedIdentity;
+    if (!identity) throw new ConnectorError('WRONG_IDENTITY', 'Cần xác minh hồ sơ Facebook trước khi kiểm tra bài đã đăng.');
+    return findPublishedGroupPost(this.page, this.opts.baseUrl, group, text, identity, { from, to }, () => this.requireFacebookSession());
   }
 
   async replaceProfilePhoto({ kind, externalId, file, beforeSave }: Parameters<NonNullable<PublishSession['replaceProfilePhoto']>>[0]) {

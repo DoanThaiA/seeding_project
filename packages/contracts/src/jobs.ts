@@ -42,7 +42,7 @@ export const SOURCE_POLL_BUSY_RETRIES = 16;
 
 export const JobSchemas = {
   [Q.TargetBrowser]: z.object({ runId: id }),
-  [Q.GroupPost]: z.object({ runId: id }),
+  [Q.GroupPost]: z.object({ runId: id, verificationId: id.optional() }),
   [Q.FriendCollection]: z.object({ runId: id }),
   [Q.SourcePoll]: z.object({
     sourceId: id, collectComments: z.boolean().optional(), scheduled: z.boolean().optional(), requestedAt: z.string().datetime().optional(),

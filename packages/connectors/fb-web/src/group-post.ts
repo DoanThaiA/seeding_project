@@ -3,11 +3,12 @@ import { ConnectorError } from '@seedingsys/connectors-core';
 import type { GroupPostReceipt } from '@seedingsys/contracts';
 import { facebookGroupUrl } from '@seedingsys/domain';
 import { typeComposerText } from './composer';
+import { findPublishedGroupPost, groupPostCards, groupPostPermalink } from './group-post-receipt';
 
 const publicGroup = /^(?:Nhóm công khai|Public group)(?:\s*[·•].*)?$/i;
 const privateGroup = /^(?:Nhóm riêng tư|Private group)(?:\s*[·•].*)?$/i;
 const openComposer = /^(?:Viết gì đó|Bạn viết gì đi|Viết bài|Write something)(?:\s*[.!…]*)$|bạn đang nghĩ gì/i;
-const needsApproval = /(?:bài viết (?:của bạn )?(?:đang chờ|đã được gửi để) (?:phê )?duyệt|(?:your )?post (?:is pending approval|was submitted for approval|submitted for approval))/i;
+const needsApproval = /(?:bài viết (?:của bạn )?(?:đang chờ|đã được gửi để) (?:quản trị viên )?(?:phê )?duyệt|(?:your )?post (?:is pending approval|was submitted for approval|submitted for approval))/i;
 const composerTitle = /^(?:Tạo bài (?:viết|đăng)(?: mới| công khai)?|Create (?:a )?(?:new )?post)$/i;
 const submitLabel = /^(?:Đăng(?: bài(?: viết)?)?|Post|Gửi để phê duyệt|Submit for approval)$/i;
 const acknowledgeLabel = /^(?:OK|Đồng ý|Đã hiểu|Got it)$/i;
@@ -41,17 +42,9 @@ export async function postToGroup(page: Page, baseUrl: string, group: URL, text:
   const canonicalGroup = canonicalHref && URL.canParse(canonicalHref, group) && facebookGroupUrl(new URL(canonicalHref, group).href);
   if (canonicalGroup) paths.add(canonicalGroup.pathname);
 
-  const postLink = (href: string) => {
-    try {
-      const url = new URL(href, page.url());
-      const match = /^(\/groups\/[\w.-]+\/)(posts|permalink)\/([a-z0-9_]{1,160})\/?$/i.exec(url.pathname);
-      if ((url.origin !== origin && url.origin !== group.origin) || !match || !paths.has(match[1].toLowerCase()) ||
-        url.searchParams.has('comment_id') || url.searchParams.has('reply_comment_id')) return null;
-      return { id: match[3], permalink: new URL(url.pathname, group.origin).href };
-    } catch { return null; }
-  };
-  const pending = page.getByRole('status').or(page.getByRole('alert')).or(page.getByRole('dialog'))
-    .filter({ hasText: needsApproval, visible: true });
+  const postLink = (href: string) => groupPostPermalink(href, page.url(), group, paths);
+  const notices = page.getByRole('status').or(page.getByRole('alert')).or(page.getByRole('dialog')).filter({ visible: true });
+  const pending = notices.filter({ hasText: needsApproval });
 
   const open = main.getByRole('button', { name: openComposer }).or(main.getByText(openComposer)).and(groupHeader).filter({ visible: true }).first();
   await open.click().catch(() => {
@@ -90,43 +83,38 @@ export async function postToGroup(page: Page, baseUrl: string, group: URL, text:
     throw new ConnectorError('PREVIEW_MISMATCH', 'Group hoặc nội dung trong ô soạn bài đã thay đổi.');
   }
   const existing = new Set((await page.locator('a[href*="/groups/"]').evaluateAll(links => links.map(link => link.getAttribute('href') ?? '')))
-    .map(href => postLink(href)?.id).filter(Boolean));
+    .flatMap(href => postLink(href)?.id ?? []));
   const alreadyPending = await pending.count() > 0;
 
   await beforeSubmit();
+  const submittedAt = Date.now();
   await post.click({ timeout: 10_000 });
 
-  const receipt = page.getByRole('link', { name: /^(?:Xem bài viết|View post|See post)$/i }).filter({ visible: true });
-  const deadline = Date.now() + 8000;
+  const receipt = notices.getByRole('link', { name: /^(?:Xem bài viết|View post|See post)$/i }).filter({ visible: true });
+  const deadline = Date.now() + 7000;
+  let composerClosed = false;
   do {
-    if (!alreadyPending && await pending.count()) return { status: 'PENDING_APPROVAL' };
     const toastLinks = await receipt.evaluateAll(links => links.map(link => link.getAttribute('href') ?? ''));
     const shown = new Map(toastLinks.flatMap(href => {
       const link = postLink(href);
       return link && !existing.has(link.id) ? [[link.id, link.permalink] as const] : [];
     }));
     if (shown.size === 1) return { status: 'POSTED', permalink: [...shown.values()][0] };
+    if (!alreadyPending && await pending.count()) return { status: 'PENDING_APPROVAL', approvalConfirmed: true };
 
-    if (inGroup() && !await dialog.count()) {
-      const cards = main.getByRole('article').filter({ has: page.getByText(text, { exact: true }), visible: true });
-      for (const card of await cards.all()) {
-        const links = await card.locator('a[href]').evaluateAll(anchors => anchors.map(anchor => (anchor as HTMLAnchorElement).href));
-        const owned = links.some(href => {
-          const url = new URL(href);
-          if (url.origin !== origin) return false;
-          const author = url.pathname === '/profile.php' ? url.searchParams.get('id')
-            : url.pathname.match(/^\/(?:people\/[^/]+\/|groups\/[^/]+\/user\/)?([\w.]+)\/?$/)?.[1];
-          return author?.toLowerCase() === identity;
-        });
-        if (!owned) continue;
-        for (const href of links) {
-          const link = postLink(href);
-          if (link && !existing.has(link.id)) shown.set(link.id, link.permalink);
-        }
-      }
+    composerClosed = !await dialog.count();
+    if (composerClosed && inGroup()) {
+      const matches = await groupPostCards(page, group, text, identity, paths, existing);
+      for (const [id, permalink] of matches) shown.set(id, permalink);
       if (shown.size === 1) return { status: 'POSTED', permalink: [...shown.values()][0] };
     }
     await page.waitForTimeout(400);
   } while (Date.now() < deadline);
-  return { status: 'UNKNOWN' };
+  if (composerClosed) {
+    // Facebook sometimes publishes the post without a link in the confirmation message.
+    const permalink = await findPublishedGroupPost(page, baseUrl, group, text, identity,
+      { from: new Date(submittedAt - 1000), to: new Date() }, checkSession, paths, existing).catch(() => null);
+    if (permalink) return { status: 'POSTED', permalink };
+  }
+  return { status: 'PENDING_APPROVAL', approvalConfirmed: false };
 }

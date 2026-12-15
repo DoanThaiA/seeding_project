@@ -205,6 +205,7 @@ export interface PublishSession {
   checkIdentity(expectedExternalId: string): Promise<{ ok: boolean; observed?: string }>;
   findPublicGroups?(keyword: string): Promise<GroupSearchResult[]>;
   postToGroup?(input: { group: URL; text: string }, beforeSubmit: () => Promise<void>): Promise<GroupPostReceipt>;
+  findPublishedGroupPost?(input: { group: URL; text: string; from: Date; to: Date }): Promise<string | null>;
   postComment?(input: { post: URL; parentId?: string; text: string }, beforeSubmit: () => Promise<void>): Promise<{ externalId: string; permalink: string } | null>;
   resolveCommentPost?(share: URL): Promise<URL>;
   readCommentPost?(link: URL): Promise<CommentPostSnapshot>;

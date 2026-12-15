@@ -1,12 +1,13 @@
 import type { PublishSession } from '@seedingsys/connectors-core';
 import { GROUP_POST_ATTEMPT_MS, GROUP_POST_KIND, GROUP_POST_RETRIES, GROUP_POST_WAIT_MS, GroupPostData,
-  groupPostActive } from '@seedingsys/contracts';
+  GROUP_POST_VERIFY_ATTEMPT_MS, groupPostActive, groupPostNeedsVerification, groupPostVerificationActive } from '@seedingsys/contracts';
 import { accountResource, acquireLease, activeKillSwitch, assertLeaseHeld, audit, json, releaseLease, tx } from '@seedingsys/db';
-import { facebookGroupUrl, RetryLaterError } from '@seedingsys/domain';
+import { facebookGroupPostLink, facebookGroupUrl, RetryLaterError } from '@seedingsys/domain';
 import type { BrowserCtx } from '../ctx';
 import { withTimeout } from '../runtime/timeout';
 
 const uncertainMessage = 'Mở group trên Facebook để kiểm tra kết quả trước khi gửi lại.';
+const waitingForLink = 'Chưa có liên kết bài đã đăng. Có thể kiểm tra lại trên Facebook.';
 
 export async function handleGroupPost(ctx: BrowserCtx, runId: string, nodeId: string, retryCount: number) {
   const { db, clock } = ctx;
@@ -65,6 +66,7 @@ export async function handleGroupPost(ctx: BrowserCtx, runId: string, nodeId: st
     const connector = ctx.registry.publisher(target.connector);
     if (!connector.capabilities(ref).TEXT) throw new Error('Phiên Facebook chưa bật chức năng đăng bài văn bản.');
 
+    let submittedAt: string | undefined;
     const receipt = await withTimeout((async () => {
       session = await withTimeout(connector.openSession(ref), 40_000, 'mở hồ sơ Facebook', late => late.close());
       if (!session.postToGroup || !(await session.checkIdentity(target.externalId)).ok) {
@@ -79,27 +81,96 @@ export async function handleGroupPost(ctx: BrowserCtx, runId: string, nodeId: st
           const ready = await t.targetAccount.findFirst({ where: { id: target.id, enabled: true, connector: target.connector,
             externalId: target.externalId, profile: { is: { id: profile.id, profileDir: profile.profileDir, workerNodeId: profile.workerNodeId } } },
             select: { id: true } });
-          const changed = ready && await t.targetBrowserRun.updateMany({ where: { ...where, status: 'RUNNING' }, data: { status: 'COMMITTING' } });
+          const changed = ready && await t.targetBrowserRun.updateMany({ where: { ...where, status: 'RUNNING' },
+            data: { status: 'COMMITTING', results: json({ ...data, submittedAt: now.toISOString() }) } });
           if (!changed?.count) throw new Error('Hồ sơ hoặc lượt đăng vừa thay đổi.');
+          submittedAt = now.toISOString();
         });
         abort.signal.throwIfAborted();
       });
     })(), GROUP_POST_ATTEMPT_MS, 'đăng bài vào group');
 
+    if (!submittedAt) throw new Error('Phiên Facebook chưa xác thực bước gửi.');
     await tx(db, async t => {
+      const link = receipt.status === 'POSTED' ? facebookGroupPostLink(receipt.permalink) : null;
+      const status = link ? 'POSTED' : 'PENDING_APPROVAL';
       const changed = await t.targetBrowserRun.updateMany({ where: { ...where, status: 'COMMITTING' }, data: {
-        status: receipt.status,
-        message: receipt.status === 'UNKNOWN' ? uncertainMessage : receipt.status === 'POSTED'
-          ? 'Facebook đã trả liên kết bài viết.' : 'Facebook báo bài đang chờ quản trị viên duyệt.',
-        results: json(receipt.status === 'POSTED' ? { ...data, permalink: receipt.permalink } : data),
+        status,
+        message: link ? 'Đã xác thực liên kết bài trên Facebook.'
+          : receipt.status === 'PENDING_APPROVAL' && receipt.approvalConfirmed ? 'Facebook báo bài đang chờ quản trị viên duyệt.' : waitingForLink,
+        results: json({ ...data, submittedAt, ...(link && { permalink: link.url.href }) }),
       } });
       if (changed.count) await audit(t, { entityType: 'target', entityId: target.id, action: 'group_post_result', actor: ctx.actor,
-        at: clock.now(), data: { runId, groupUrl: group.href, status: receipt.status } });
+        at: clock.now(), data: { runId, groupUrl: group.href, status, permalink: link?.url.href ?? null } });
     });
   } catch (error) {
     abort.abort();
     const message = error instanceof Error ? error.message.split('\n')[0].slice(0, 350) : 'Không mở được ô đăng bài trong group.';
     if (!(await move('COMMITTING', 'UNKNOWN', uncertainMessage)).count) await move('RUNNING', 'FAILED', message);
+  } finally {
+    if (session) await withTimeout(session.close(), 10_000, 'đóng phiên Facebook').catch(() => undefined);
+    await releaseLease(db, lease, clock.now());
+  }
+}
+
+export async function handleGroupPostVerification(ctx: BrowserCtx, runId: string, verificationId: string, nodeId: string, retryCount: number) {
+  const { db, clock } = ctx;
+  const run = await db.targetBrowserRun.findFirst({ where: { id: runId, kind: GROUP_POST_KIND },
+    include: { target: { include: { profile: true } } } });
+  if (!run || !groupPostNeedsVerification(run.status)) return;
+  const { verification, ...data } = GroupPostData.parse(run.results);
+  if (verification?.id !== verificationId) return;
+  const target = run.target;
+  const where = { id: run.id, kind: GROUP_POST_KIND, status: run.status,
+    results: { path: ['verification', 'id'], equals: verificationId } };
+  const finish = (message: string) => db.targetBrowserRun.updateMany({ where,
+    data: { message, results: json(data) } });
+  if (!groupPostVerificationActive(verification, clock.now())) {
+    await finish('Lượt kiểm tra đã hết thời gian chờ. Có thể kiểm tra lại.');
+    return;
+  }
+  const profile = target.profile;
+  const group = facebookGroupUrl(run.profileUrl ?? '');
+  if (!group || !target.enabled || target.connector !== 'fb-web' || !profile || target.externalId !== data.targetExternalId) {
+    await finish('Group hoặc hồ sơ Facebook đã thay đổi. Kiểm tra lại cấu hình hồ sơ.');
+    return;
+  }
+  const lease = profile.workerNodeId && profile.workerNodeId !== nodeId ? null :
+    await acquireLease(db, { resource: accountResource(target.id), holder: ctx.workerId,
+      ttlMs: GROUP_POST_VERIFY_ATTEMPT_MS + 30_000, now: clock.now(), purpose: 'group-post-verification' });
+  if (!lease) {
+    if (retryCount < GROUP_POST_RETRIES) throw new RetryLaterError('Đang chờ hồ sơ Facebook để kiểm tra bài.');
+    await finish('Hồ sơ Facebook đang bận. Có thể kiểm tra lại.');
+    return;
+  }
+
+  let session: PublishSession | undefined;
+  try {
+    session = await withTimeout(ctx.registry.publisher(target.connector).openSession({ ...target, profileDir: profile.profileDir }),
+      35_000, 'mở hồ sơ kiểm tra bài đã đăng', late => late.close());
+    const permalink = await withTimeout((async () => {
+      if (!session?.findPublishedGroupPost || !(await session.checkIdentity(target.externalId)).ok) {
+        throw new Error('Hồ sơ B cần đăng nhập đúng tài khoản Facebook.');
+      }
+      const from = data.submittedAt ? Date.parse(data.submittedAt) - 1000 : +run.createdAt - 1000;
+      const to = data.submittedAt ? from + 2 * 60_000 : from + GROUP_POST_WAIT_MS + GROUP_POST_ATTEMPT_MS;
+      return session.findPublishedGroupPost({ group, text: data.text, from: new Date(from), to: new Date(to) });
+    })(), 50_000, 'kiểm tra bài đã đăng');
+    const link = permalink && facebookGroupPostLink(permalink);
+    await tx(db, async t => {
+      const now = clock.now();
+      if (!await assertLeaseHeld(t, lease, now)) throw new Error('Phiên kiểm tra đã hết hiệu lực.');
+      const status = link ? 'POSTED' : 'PENDING_APPROVAL';
+      const changed = await t.targetBrowserRun.updateMany({ where, data: { status,
+        message: link ? 'Đã xác thực liên kết bài trên Facebook.' : waitingForLink,
+        results: json({ ...data, ...(link && { permalink: link.url.href }) }),
+      } });
+      if (changed.count) await audit(t, { entityType: 'target', entityId: target.id, action: 'group_post_verified', actor: ctx.actor,
+        at: now, data: { runId, status, permalink: link ? link.url.href : null } });
+    });
+  } catch (error) {
+    const detail = error instanceof Error ? error.message.split('\n')[0].slice(0, 220) : 'Phiên kiểm tra bị gián đoạn.';
+    await finish(`Chưa kiểm tra được trên Facebook. ${detail}`);
   } finally {
     if (session) await withTimeout(session.close(), 10_000, 'đóng phiên Facebook').catch(() => undefined);
     await releaseLease(db, lease, clock.now());
