@@ -10,6 +10,7 @@ import {
 import { IMPLEMENTED_FORMATS, fbTargetProfilePath, fbWebOptionsFromEnv, type FbWebOptions } from './config';
 import { SELECTORS_VERSION } from './selectors';
 import { FbWebSession } from './session';
+import { manualLoginExecutable, openPlainBrowser } from './manual-login';
 
 export * from './config';
 export { SELECTORS_VERSION, AUDIENCE_LABEL, sel } from './selectors';
@@ -52,25 +53,10 @@ export class FbWebPublishConnector implements PublishConnector {
    * Open a VISIBLE browser on the target's profile so a person can log in themselves (password,
    * 2-step, any checkpoint). Nothing here types credentials or automates the login.
    * `closed` resolves when the person closes the window. The profile must not be in use.
+   * The window is a plain browser process, not a Playwright one: see openPlainBrowser.
    */
   async openForManualLogin(target: TargetRef): Promise<{ closed: Promise<void>; close: () => Promise<void> }> {
-    const ctx = await chromium.launchPersistentContext(this.profilePath(target), {
-      headless: false,
-      channel: this.opts.channel,
-      executablePath: this.opts.executablePath,
-      locale: 'vi-VN',
-      timezoneId: 'Asia/Ho_Chi_Minh',
-      viewport: null,
-    });
-    const page = ctx.pages()[0] ?? (await ctx.newPage());
-    const closed = new Promise<void>(resolve => ctx.once('close', () => resolve()));
-    try {
-      await page.goto(this.opts.baseUrl, { waitUntil: 'domcontentloaded' });
-      return { closed, close: () => ctx.close() };
-    } catch (error) {
-      await ctx.close().catch(() => undefined);
-      throw error;
-    }
+    return openPlainBrowser(manualLoginExecutable(this.opts), this.profilePath(target), this.opts.baseUrl);
   }
 
   async openSession(target: TargetRef): Promise<FbWebSession> {
