@@ -236,6 +236,7 @@ model TargetAccount {
   enabled      Boolean  @default(true)
   styleProfile Json     @default("{}") @map("style_profile") // caption style config for the LLM
   profileDetails Json?  @map("profile_details")
+  archivedAt   DateTime? @map("archived_at") @db.Timestamptz(3)
   createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt    DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
 

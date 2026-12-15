@@ -121,6 +121,7 @@ const REASONS: Record<string, string> = {
   NO_WORKER: 'Đang chờ worker của tài khoản',
   NO_CONNECTOR_RELEASE: 'Chưa có kết nối đăng đang hoạt động',
   TARGET_DISABLED: 'Tài khoản đích đang tắt',
+  TARGET_ARCHIVED: 'Tài khoản đích đã được xóa',
   MAPPING_DISABLED: 'Luồng nguồn → đích đang tắt',
   PUBLISH_INTERVAL_NOT_ELAPSED: 'Đang chờ đủ khoảng cách giữa hai bài',
   STRICT_ORDER_WAIT: 'Đang đợi bài cũ hơn được xử lý',

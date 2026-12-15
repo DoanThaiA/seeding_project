@@ -51,7 +51,8 @@ export class LibraryController {
     const [sources, targets] = await Promise.all([
       this.db.source.findMany({ select: { ...profileFields, connector: true, lastSuccessAt: true, lastError: true, lastIncomplete: true,
         _count: { select: { posts: { where: { archivedAt: null } } } } } }),
-      this.db.targetAccount.findMany({ select: { ...profileFields, _count: { select: { publications: { where: { status: { in: [...SUCCESS] } } } } } } }),
+      this.db.targetAccount.findMany({ where: { archivedAt: null },
+        select: { ...profileFields, _count: { select: { publications: { where: { status: { in: [...SUCCESS] } } } } } } }),
     ]);
     const order = (a: { code: string }, b: { code: string }) => a.code.localeCompare(b.code, 'en', { numeric: true });
     return { sources: sources.sort(order).map(source => ({ ...source,

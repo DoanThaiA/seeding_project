@@ -36,6 +36,9 @@ export async function handleTargetBrowser(ctx: BrowserCtx, runId: string, nodeId
       });
       return;
     }
+    if (!await db.targetAccount.findUnique({ where: { id: target.id, archivedAt: null }, select: { id: true } })) {
+      throw new Error('Tài khoản đích đã được xóa.');
+    }
     if (target.connector !== 'fb-web' || (target.profile?.workerNodeId && target.profile.workerNodeId !== nodeId))
       throw new Error('Cần chạy trên máy worker đang giữ hồ sơ Facebook của tài khoản này.');
     if (run.kind === FRIEND_COLLECTION_KIND) {

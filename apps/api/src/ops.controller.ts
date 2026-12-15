@@ -15,6 +15,7 @@ const DISPATCH_MESSAGES: Record<string, string> = {
   NO_WORKER: 'Tài khoản đích chưa có worker đang hoạt động.',
   NO_CONNECTOR_RELEASE: 'Cách đăng của tài khoản đích chưa có phiên bản hoạt động.',
   TARGET_DISABLED: 'Tài khoản đích đang tắt.',
+  TARGET_ARCHIVED: 'Tài khoản đích đã được xóa.',
   AUDIENCE_CONFIG_CHANGED: 'Quyền xem đã duyệt khác cài đặt hiện tại. Xác nhận quyền xem mới trước khi đăng.',
   MAPPING_DISABLED: 'Luồng từ nguồn đến tài khoản đích đang tắt.',
   STRICT_ORDER_WAIT: 'Luồng đang bật giữ thứ tự và còn bài cũ hơn cần xử lý.',
@@ -156,7 +157,7 @@ export class OpsController {
   async dashboard() {
     const now = this.clock.now();
     const sources = await this.db.source.findMany({ orderBy: { code: 'asc' } });
-    const targets = await this.db.targetAccount.findMany({ orderBy: { code: 'asc' } });
+    const targets = await this.db.targetAccount.findMany({ where: { archivedAt: null }, orderBy: { code: 'asc' } });
     const paused = await this.db.control.findMany({ where: { paused: true } });
     // Backlog = READY, still valid, and not published / in flight for that target.
     const ready = await this.db.$queryRaw<Array<{ target_id: string; n: number; oldest: Date | null }>>`
