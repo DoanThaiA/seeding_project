@@ -11,3 +11,4 @@ export * from './target-health';
 export * from './persona-insight';
 export * from './group-posts';
 export * from './customer-tools';
+export * from './hot-posts';

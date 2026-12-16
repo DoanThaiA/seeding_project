@@ -134,3 +134,11 @@ export function facebookSourceUrl(ref: string): URL | null {
     return null;
   }
 }
+
+/** Canonical URL to inspect for a public group or fanpage. Privacy/type is verified on the feed. */
+export function facebookPostSearchSource(ref: string) {
+  const group = facebookGroupUrl(ref);
+  if (group) return { kind: 'group' as const, url: group };
+  const page = facebookSourceUrl(ref);
+  return page ? { kind: 'page' as const, url: page } : null;
+}

@@ -71,7 +71,7 @@ export class ScheduleController {
           totals.posted++;
         } else if (publication && (publication.status === 'QUEUED' || ACTIVE.includes(publication.status) || publication.status === 'RECONCILING')) {
           totals.active++;
-        } else if (slot.reason === stoppedReason || publication?.lastReason === stoppedReason) {
+        } else if ([stoppedReason, 'TARGET_ARCHIVED'].some(reason => slot.reason === reason || publication?.lastReason === reason)) {
           totals.stopped++;
         } else {
           totals.failed++;
@@ -121,7 +121,9 @@ export class ScheduleController {
         throw new ConflictException('Có bài thuộc luồng hoặc đích đang tắt.');
       }
       const targetIds = variants.length ? [...new Set(variants.map(v => v.targetId))] : [...byTarget.keys()];
-      await t.$queryRaw`SELECT id FROM target_accounts WHERE id=ANY(${targetIds}::uuid[]) ORDER BY id FOR UPDATE`;
+      const locked = await t.$queryRaw<Array<{ id: string }>>`SELECT id FROM target_accounts
+        WHERE id=ANY(${targetIds}::uuid[]) AND archived_at IS NULL ORDER BY id FOR UPDATE`;
+      if (locked.length !== targetIds.length) throw new ConflictException('Có tài khoản đích đã được xóa.');
       if (variants.length) {
         const reserved = await t.publicationSlot.findFirst({ where: { scheduledVariantId: { in: variantIds },
           status: { in: [...waitingSlots, ...activeSlots] }, schedule: { stoppedAt: null } }, select: { id: true } });

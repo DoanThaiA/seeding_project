@@ -5,7 +5,9 @@ import Link from 'next/link';
 import { useEffect, useState, useTransition, type ReactNode } from 'react';
 
 /** Calls the API through the same-origin proxy. Never throws. */
-export async function bff<T = unknown>(method: 'POST' | 'PUT' | 'PATCH', path: string, body?: unknown): Promise<{ ok: true; data: T } | { ok: false; error: string }> {
+type MutationMethod = 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+
+export async function bff<T = unknown>(method: MutationMethod, path: string, body?: unknown): Promise<{ ok: true; data: T } | { ok: false; error: string }> {
   try {
     const res = await fetch(`/bff/${path}`, {
       method,
@@ -120,7 +122,7 @@ export function ActionButton({
   disabled,
 }: {
   path: string;
-  method?: 'POST' | 'PUT' | 'PATCH';
+  method?: MutationMethod;
   body?: unknown;
   children: ReactNode;
   className?: string;

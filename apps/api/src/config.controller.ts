@@ -1,7 +1,8 @@
-import { BadRequestException, Body, ConflictException, Controller, Get, Inject, NotFoundException, Param, ParseUUIDPipe, Patch, Post } from '@nestjs/common';
+import { BadRequestException, Body, ConflictException, Controller, Delete, Get, Inject, NotFoundException, Param, ParseUUIDPipe, Patch, Post } from '@nestjs/common';
 import { z } from 'zod';
 import { MAX_POLL_POSTS, Q, TARGET_HEALTH_KIND, TARGET_HEALTH_MS, TargetHealthResult } from '@seedingsys/contracts';
-import { activeKillSwitch, activeLease, audit, enqueue, Prisma, profileScanBlocksPoll, sourceResource, tx, type Db } from '@seedingsys/db';
+import { accountResource, acquireLease, activeKillSwitch, activeLease, audit, enqueue, movePublication, moveSlot, Prisma,
+  profileScanBlocksPoll, releaseLease, sourceResource, tx, type Db } from '@seedingsys/db';
 import { facebookSourceUrl, isFacebookTimelineReader, type Clock } from '@seedingsys/domain';
 import { Roles, type Principal } from './auth';
 import { CLOCK, DB } from './tokens';
@@ -191,13 +192,19 @@ export class ConfigController {
 
   @Get('targets')
   async targets() {
-    return out(await this.db.targetAccount.findMany({ orderBy: { code: 'asc' }, include: { profile: true }, omit: { profileDetails: true } }));
+    return out(await this.db.targetAccount.findMany({ where: { archivedAt: null }, orderBy: { code: 'asc' },
+      include: { profile: true }, omit: { profileDetails: true } }));
   }
   @Post('targets')
   @Roles('admin')
   async createTarget(@Body() body: unknown, @Actor() a: Principal) {
     const d = parse(TargetIn, body);
-    const t = await this.db.targetAccount.create({ data: { ...d, styleProfile: (d.styleProfile ?? {}) as object } });
+    const t = await this.db.targetAccount.create({ data: { ...d, styleProfile: (d.styleProfile ?? {}) as object } }).catch(error => {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+        throw new ConflictException('Mã đích đã được sử dụng. Chọn mã khác.');
+      }
+      throw error;
+    });
     await audit(this.db, { entityType: 'target', entityId: t.id, action: 'created', actor: a.actor, at: this.clock.now() });
     return out(t);
   }
@@ -205,14 +212,60 @@ export class ConfigController {
   @Roles('admin')
   async updateTarget(@Param('id') id: string, @Body() body: unknown, @Actor() a: Principal) {
     const d = parse(TargetIn.partial(), body);
-    const t = await this.db.targetAccount.update({ where: { id }, data: { ...d, styleProfile: d.styleProfile as object | undefined } });
+    const t = await this.db.targetAccount.update({ where: { id, archivedAt: null },
+      data: { ...d, styleProfile: d.styleProfile as object | undefined } }).catch(error => {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') {
+        throw new NotFoundException('Không tìm thấy tài khoản đích.');
+      }
+      throw error;
+    });
     await audit(this.db, { entityType: 'target', entityId: id, action: 'updated', actor: a.actor, data: body, at: this.clock.now() });
     return out(t);
+  }
+
+  @Delete('targets/:id')
+  @Roles('admin')
+  async deleteTarget(@Param('id', ParseUUIDPipe) id: string, @Actor() actor: Principal) {
+    return tx(this.db, async t => {
+      const target = await t.targetAccount.findUnique({ where: { id }, select: { code: true, archivedAt: true } });
+      if (!target) throw new NotFoundException('Không tìm thấy tài khoản đích.');
+      if (target.archivedAt) return { ok: true };
+      const now = this.clock.now();
+      const lease = await acquireLease(t, { resource: accountResource(id), holder: actor.actor,
+        purpose: 'archive-target', ttlMs: 60_000, now });
+      if (!lease) throw new ConflictException('Hồ sơ đang được sử dụng. Đóng cửa sổ Facebook hoặc chờ tác vụ hoàn tất rồi thử lại.');
+
+      const deleted = await t.targetAccount.updateMany({ where: { id, archivedAt: null }, data: { archivedAt: now, enabled: false } });
+      if (deleted.count) {
+        await t.sourceTargetMapping.updateMany({ where: { targetId: id, enabled: true }, data: { enabled: false } });
+        await t.targetBrowserRun.updateMany({ where: { targetId: id, status: 'QUEUED' },
+          data: { status: 'FAILED', message: 'Tài khoản đích đã được xóa.' } });
+        await t.publicationSlot.updateMany({ where: { targetId: id, status: { in: ['PLANNED', 'DEFERRED', 'RESERVED'] } },
+          data: { status: 'MISSED', reason: 'TARGET_ARCHIVED' } });
+        const queued = await t.publication.findMany({ where: { targetId: id, status: 'QUEUED' },
+          select: { id: true, jobVersion: true, slotId: true } });
+        for (const publication of queued) {
+          const change = { actor: actor.actor, now, reason: 'TARGET_ARCHIVED' };
+          const cancelled = await movePublication(t, { ...change, id: publication.id, expectedJobVersion: publication.jobVersion,
+            from: 'QUEUED', to: 'CANCELLED' });
+          if (cancelled && publication.slotId) {
+            await moveSlot(t, { ...change, id: publication.slotId, from: 'DISPATCHED', to: 'MISSED' });
+            await moveSlot(t, { ...change, id: publication.slotId, from: 'STARTED', to: 'DONE' });
+          }
+        }
+        await audit(t, { entityType: 'target', entityId: id, action: 'archived', actor: actor.actor, at: now, data: { code: target.code } });
+      }
+      await releaseLease(t, lease, this.clock.now());
+      return { ok: true };
+    });
   }
 
   @Get('targets/:id/browser')
   @Roles('admin')
   async browserRuns(@Param('id', ParseUUIDPipe) id: string) {
+    if (!await this.db.targetAccount.findUnique({ where: { id, archivedAt: null }, select: { id: true } })) {
+      throw new NotFoundException('Không tìm thấy tài khoản đích.');
+    }
     const latest = (kind: string) => this.db.targetBrowserRun.findFirst({ where: { targetId: id, kind }, orderBy: { createdAt: 'desc' } });
     const [login, scan] = await Promise.all([latest('login'), latest('scan')]);
     const visible = (run: typeof scan) => run && ['QUEUED', 'RUNNING', 'OPEN'].includes(run.status)
@@ -232,7 +285,7 @@ export class ConfigController {
       ? 'https://www.facebook.com/profile.php?id=' + input.profile : input.profile) : null;
     return tx(this.db, async t => {
       await t.$queryRaw`SELECT id FROM target_accounts WHERE id = ${id}::uuid FOR UPDATE`;
-      const target = await t.targetAccount.findUnique({ where: { id } });
+      const target = await t.targetAccount.findUnique({ where: { id, archivedAt: null } });
       if (!target || target.connector !== 'fb-web') throw new BadRequestException('Chọn tài khoản Facebook đã lưu.');
       const busy = await t.targetBrowserRun.findFirst({ where: { targetId: id, status: { in: ['QUEUED', 'RUNNING', 'OPEN'] },
         kind: { in: ['login', 'scan'] },
@@ -249,7 +302,7 @@ export class ConfigController {
   @Roles('admin')
   async targetHealth() {
     const [targets, runs] = await Promise.all([
-      this.db.targetAccount.findMany({ orderBy: { code: 'asc' },
+      this.db.targetAccount.findMany({ where: { archivedAt: null }, orderBy: { code: 'asc' },
         select: { id: true, code: true, name: true, enabled: true, connector: true, profile: { select: { id: true } } } }),
       this.db.targetBrowserRun.findMany({ where: { kind: TARGET_HEALTH_KIND }, orderBy: { createdAt: 'desc' }, take: 500,
         select: { targetId: true, status: true, message: true, results: true, createdAt: true } }),
@@ -279,7 +332,7 @@ export class ConfigController {
     const now = this.clock.now();
     return tx(this.db, async t => {
       const targets = await t.targetAccount.findMany({ orderBy: { code: 'asc' },
-        where: { connector: 'fb-web', ...(input.targetId ? { id: input.targetId } : { enabled: true }) },
+        where: { archivedAt: null, connector: 'fb-web', ...(input.targetId ? { id: input.targetId } : { enabled: true }) },
         select: { id: true, code: true, profile: { select: { id: true } } } });
       if (!targets.length) throw new BadRequestException('Không có tài khoản B nào để kiểm tra.');
       const started: string[] = [];
@@ -314,19 +367,31 @@ export class ConfigController {
 
   @Get('mappings')
   async mappings() {
-    return out(await this.db.sourceTargetMapping.findMany({ include: { source: { select: { code: true } }, target: { select: { code: true } } } }));
+    return out(await this.db.sourceTargetMapping.findMany({ where: { target: { archivedAt: null } },
+      include: { source: { select: { code: true } }, target: { select: { code: true } } } }));
   }
   @Post('mappings')
   @Roles('admin')
   async createMapping(@Body() body: unknown, @Actor() a: Principal) {
-    const m = await this.db.sourceTargetMapping.create({ data: parse(MappingIn, body) });
-    await audit(this.db, { entityType: 'mapping', entityId: m.id, action: 'created', actor: a.actor, at: this.clock.now() });
+    const data = parse(MappingIn, body);
+    const m = await tx(this.db, async t => {
+      const target = await t.$queryRaw<Array<{ id: string }>>`SELECT id FROM target_accounts
+        WHERE id = ${data.targetId}::uuid AND archived_at IS NULL FOR UPDATE`;
+      if (!target.length) throw new NotFoundException('Không tìm thấy tài khoản đích.');
+      const mapping = await t.sourceTargetMapping.create({ data });
+      await audit(t, { entityType: 'mapping', entityId: mapping.id, action: 'created', actor: a.actor, at: this.clock.now() });
+      return mapping;
+    });
     return out(m);
   }
   @Patch('mappings/:id')
   @Roles('admin')
   async updateMapping(@Param('id') id: string, @Body() body: unknown, @Actor() a: Principal) {
-    const m = await this.db.sourceTargetMapping.update({ where: { id }, data: parse(MappingIn.partial().omit({ sourceId: true, targetId: true }), body) });
+    const m = await this.db.sourceTargetMapping.update({ where: { id, target: { archivedAt: null } },
+      data: parse(MappingIn.partial().omit({ sourceId: true, targetId: true }), body) }).catch(error => {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') throw new NotFoundException('Không tìm thấy luồng.');
+      throw error;
+    });
     await audit(this.db, { entityType: 'mapping', entityId: id, action: 'updated', actor: a.actor, data: body, at: this.clock.now() });
     return out(m);
   }

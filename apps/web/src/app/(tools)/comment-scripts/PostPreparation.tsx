@@ -7,7 +7,7 @@ export type PostSnapshot = { previewId?: string; url: string; author: string | n
   capturedAt: string; imageCount?: number };
 export type GeneratedDraft = { name: string; steps: { targetId: string; text: string; replyTo: number | null }[] };
 
-type JobStatus<T> = { status: 'DONE' } & ({ post: T } | { draft: T })
+type JobStatus<T> = { status: 'DONE' } & ({ post: T } | { draft: T } | { result: T })
   | { status: 'FAILED'; error: string }
   | { status: 'QUEUED' | 'RUNNING' };
 
@@ -33,7 +33,7 @@ export function useCommentJob<T>() {
           throw new Error('Chưa kiểm tra được kết quả. Hãy thử lại.');
         }
         const job = await response.json() as JobStatus<T>;
-        if (job.status === 'DONE') return 'post' in job ? job.post : job.draft;
+        if (job.status === 'DONE') return 'post' in job ? job.post : 'draft' in job ? job.draft : job.result;
         if (job.status === 'FAILED') throw new Error(job.error);
         await new Promise(resolve => setTimeout(resolve, 1500));
       }

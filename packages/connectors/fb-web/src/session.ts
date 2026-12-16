@@ -13,7 +13,7 @@ import {
   type VerifyResult,
 } from '@seedingsys/connectors-core';
 import { COMMENT_POST_IMAGE_BYTES, COMMENT_POST_IMAGE_MIME, COMMENT_POST_IMAGES,
-  type CommentPostImage, type PublishSnapshot } from '@seedingsys/contracts';
+  type CommentPostImage, type HotPostQuery, type PublishSnapshot } from '@seedingsys/contracts';
 import { facebookPostId, facebookScriptPost } from '@seedingsys/domain';
 import { confirmedCommentPostIds, confirmedThreadComments } from './comments';
 import { readPostCaption, readPostImageSources } from './comment-post';
@@ -24,6 +24,7 @@ import { scanFriends, type FriendProfile } from './friends';
 import { postToGroup } from './group-post';
 import { findPublishedGroupPost } from './group-post-receipt';
 import { findPublicGroups } from './group-search';
+import { findHotPosts } from './hot-posts';
 import { parseViTime } from './vi-time';
 import { readArtworkHeader, readOwnedPhoto, uploadProfilePhoto } from './profile-artwork';
 import { prepareProfileBio, readProfileIntro } from './profile-details';
@@ -291,6 +292,11 @@ export class FbWebSession implements PublishSession {
   async findPublicGroups(keyword: string) {
     if (!this.checkedIdentity) throw new ConnectorError('WRONG_IDENTITY', 'Cần xác minh hồ sơ Facebook trước khi tìm group.');
     return findPublicGroups(this.page, this.opts.baseUrl, keyword, () => this.requireFacebookSession());
+  }
+
+  async findHotPosts(query: HotPostQuery, now: Date) {
+    if (!this.checkedIdentity) throw new ConnectorError('WRONG_IDENTITY', 'Cần xác minh hồ sơ Facebook trước khi tìm bài.');
+    return findHotPosts(this.page, this.opts.baseUrl, query, now, () => this.requireFacebookSession());
   }
 
   async postToGroup({ group, text }: { group: URL; text: string }, beforeSubmit: () => Promise<void>) {

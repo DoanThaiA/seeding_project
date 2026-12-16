@@ -44,7 +44,7 @@ export class PersonasController {
   @Get()
   async list(@Actor() actor: Principal) {
     const [targets, insights] = await Promise.all([
-      this.db.targetAccount.findMany({ orderBy: { code: 'asc' }, select: { ...fields,
+      this.db.targetAccount.findMany({ where: { archivedAt: null }, orderBy: { code: 'asc' }, select: { ...fields,
         _count: { select: { publications: { where: { status: { in: [...SUCCESS] } } } } },
       } }),
       this.insights(),
@@ -66,7 +66,7 @@ export class PersonasController {
   @Roles('admin', 'operator')
   async summaries() {
     const [targets, insights, runs] = await Promise.all([
-      this.db.targetAccount.findMany({ orderBy: { code: 'asc' },
+      this.db.targetAccount.findMany({ where: { archivedAt: null }, orderBy: { code: 'asc' },
         select: { id: true, code: true, name: true, enabled: true, externalId: true, profileDetails: true } }),
       this.insights(),
       this.db.targetBrowserRun.findMany({ where: { kind: PERSONA_INSIGHT_KIND }, orderBy: { createdAt: 'desc' }, take: 400,
@@ -98,7 +98,7 @@ export class PersonasController {
     const now = this.clock.now();
     return tx(this.db, async t => {
       const targets = await t.targetAccount.findMany({ orderBy: { code: 'asc' },
-        where: input.targetId ? { id: input.targetId } : { enabled: true },
+        where: { archivedAt: null, ...(input.targetId ? { id: input.targetId } : { enabled: true }) },
         select: { id: true, code: true } });
       if (!targets.length) throw new NotFoundException('Không có nhân vật nào để tóm tắt.');
       const started: string[] = [];

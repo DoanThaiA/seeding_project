@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { useId, useState, type ReactNode } from 'react';
-import { bff, useSubmit } from '@/components/client';
+import { ActionButton, bff, useSubmit } from '@/components/client';
 import { Badge } from '@/components/ui';
 import { fmtTime } from '@/lib/format';
 import { MAX_POLL_POSTS } from '@seedingsys/contracts';
@@ -210,7 +210,7 @@ function targetDraft(t?: TargetT) {
   return { code: t?.code ?? '', name: t?.name ?? '', externalId: t?.externalId ?? '', connector: t?.connector ?? 'fake', audience: t?.audience ?? 'ONLY_ME', enabled: t?.enabled ?? true };
 }
 
-export function TargetForm({ target, onCreated }: { target?: TargetT; onCreated?: (id: string) => void }) {
+export function TargetForm({ target, onCreated, onDeleted }: { target?: TargetT; onCreated?: (id: string) => void; onDeleted?: () => void }) {
   const id = useId();
   const [form, setForm] = useState(() => targetDraft(target));
   const savedStyle = JSON.stringify(target?.styleProfile ?? {}, null, 2);
@@ -254,7 +254,12 @@ export function TargetForm({ target, onCreated }: { target?: TargetT; onCreated?
           <label htmlFor={id + '-style'}>Thiết lập văn phong (JSON)</label>
           <textarea id={id + '-style'} className="mono" value={style} onChange={e => setStyle(e.target.value)} />
         </details>
-        <div className={styles.formActions}><button className="primary" type="submit" disabled={sub.pending || (!!target && !dirty)}>{sub.pending ? 'Đang lưu…' : target ? 'Lưu đích' : 'Thêm đích'}</button></div>
+        <div className={styles.formActions}>
+          <button className="primary" type="submit" disabled={sub.pending || (!!target && !dirty)}>{sub.pending ? 'Đang lưu…' : target ? 'Lưu đích' : 'Thêm đích'}</button>
+          {target && <ActionButton method="DELETE" path={`targets/${target.id}`} className="danger" disabled={sub.pending}
+            confirm={`Xóa ${target.code} · ${target.name} khỏi SeedingSys? Các luồng và lượt đang chờ của tài khoản sẽ dừng. Lịch sử đăng được giữ lại.`}
+            onDone={onDeleted}>Xóa tài khoản B</ActionButton>}
+        </div>
         <Feedback state={sub} />
       </form>
       {target?.connector === 'fb-web' && <div className={styles.scanStatus}>

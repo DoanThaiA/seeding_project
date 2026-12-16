@@ -24,6 +24,7 @@ export function SettingsWorkspace({ sources, targets, mappings }: {
   const [flowId, setFlowId] = useState(viewsOfFlow[0]?.mapping.id ?? 'new');
   const [sourceId, setSourceId] = useState(sources[0]?.id ?? 'new');
   const [targetId, setTargetId] = useState(targets[0]?.id ?? 'new');
+  const [deletedTarget, setDeletedTarget] = useState('');
   const activeFlow = viewsOfFlow.find(f => f.mapping.id === flowId);
 
   return <div className={styles.workspace}>
@@ -39,6 +40,7 @@ export function SettingsWorkspace({ sources, targets, mappings }: {
       {(Object.entries(views) as Array<[View, string]>).map(([key, title]) =>
         <button key={key} type="button" aria-pressed={view === key} onClick={() => setView(key)}>{title}</button>)}
     </nav>
+    {deletedTarget && <p className="okmsg" role="status">Đã xóa tài khoản {deletedTarget}.</p>}
     {view === 'flows' && <>
       <div className={styles.workArea}>
         <aside className={styles.flowList} aria-label="Danh sách luồng">
@@ -64,7 +66,10 @@ export function SettingsWorkspace({ sources, targets, mappings }: {
             </div>
             <div className={styles.cards}>
               <SourceForm key={activeFlow.source.id} source={activeFlow.source} />
-              <TargetForm key={activeFlow.target.id} target={activeFlow.target} />
+              <TargetForm key={activeFlow.target.id} target={activeFlow.target} onDeleted={() => {
+                setDeletedTarget(activeFlow.target.code);
+                setFlowId('new');
+              }} />
             </div>
             <MappingForm key={activeFlow.mapping.id} {...{ sources, targets, mappings }} mapping={activeFlow.mapping} onCreated={setFlowId} />
             {(mappings.filter(m => m.sourceId === activeFlow.source.id).length > 1 || mappings.filter(m => m.targetId === activeFlow.target.id).length > 1)
@@ -89,10 +94,13 @@ export function SettingsWorkspace({ sources, targets, mappings }: {
       <SourceForm key={sourceId} source={bySource.get(sourceId)} />
     </div>}
     {view === 'targets' && <div className={styles.resource}>
-      <div className={styles.resourcePicker}><label htmlFor="admin-target">Tài khoản đích</label><select id="admin-target" value={targetId} onChange={e => setTargetId(e.target.value)}>
+      <div className={styles.resourcePicker}><label htmlFor="admin-target">Tài khoản đích</label><select id="admin-target" value={byTarget.has(targetId) ? targetId : 'new'} onChange={e => setTargetId(e.target.value)}>
         {targets.map(t => <option key={t.id} value={t.id}>{t.code} · {t.name}</option>)}<option value="new">+ Thêm đích</option>
       </select></div>
-      <TargetForm onCreated={setTargetId} key={byTarget.get(targetId)?.id ?? 'new'} target={byTarget.get(targetId)} />
+      <TargetForm onCreated={setTargetId} key={byTarget.get(targetId)?.id ?? 'new'} target={byTarget.get(targetId)} onDeleted={() => {
+        setDeletedTarget(byTarget.get(targetId)?.code ?? '');
+        setTargetId(targets.find(target => target.id !== targetId)?.id ?? 'new');
+      }} />
     </div>}
   </div>;
 }
