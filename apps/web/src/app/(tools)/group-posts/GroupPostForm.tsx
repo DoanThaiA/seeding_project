@@ -5,6 +5,8 @@ import { useRouter } from 'next/navigation';
 import { GROUP_POST_MAX_GROUPS, GROUP_POST_MAX_TEXT } from '@seedingsys/contracts';
 import { bff } from '@/components/client';
 import { GroupSearchPicker } from './GroupSearchPicker';
+import { defaultScheduleDraft, readSchedule, ScheduleFields } from './ScheduleFields';
+import { fmtTime } from '@/lib/format';
 
 export function GroupPostForm({ targets }: { targets: Array<{ id: string; code: string; name: string }> }) {
   const router = useRouter();
@@ -13,6 +15,7 @@ export function GroupPostForm({ targets }: { targets: Array<{ id: string; code: 
   const [notice, setNotice] = useState<{ text: string; error?: boolean } | null>(null);
   const [targetId, setTargetId] = useState('');
   const [links, setLinks] = useState('');
+  const [scheduleDraft, setScheduleDraft] = useState(() => defaultScheduleDraft());
   const groupUrls = [...new Set(links.split(/\r?\n/).map(line => line.trim()).filter(Boolean))];
 
   async function submit(event: FormEvent<HTMLFormElement>) {
@@ -24,7 +27,12 @@ export function GroupPostForm({ targets }: { targets: Array<{ id: string; code: 
       setNotice({ error: true, text: `Nhập nội dung và từ 1 đến ${GROUP_POST_MAX_GROUPS} liên kết group.` });
       return;
     }
-    const data = { targetId, groupUrls, text };
+    const plan = readSchedule(scheduleDraft);
+    if ('error' in plan) {
+      setNotice({ error: true, text: plan.error });
+      return;
+    }
+    const data = { targetId, groupUrls, text, schedule: plan.schedule };
     const draft = JSON.stringify(data);
     if (lastRequest.current?.draft !== draft) {
       const bytes = crypto.getRandomValues(new Uint8Array(16));
@@ -32,11 +40,14 @@ export function GroupPostForm({ targets }: { targets: Array<{ id: string; code: 
     }
     setBusy(true);
     setNotice(null);
-    const response = await bff<{ count: number }>('POST', 'group-posts', { ...data, requestId: lastRequest.current.id });
+    const response = await bff<{ count: number; scheduledAt?: (string | null)[] }>('POST', 'group-posts', { ...data, requestId: lastRequest.current.id });
     if (response.ok) {
       setLinks('');
       lastRequest.current = null;
-      setNotice({ text: `Đã đưa ${response.data.count} lượt đăng vào hàng chờ.` });
+      const times = (response.data.scheduledAt ?? []).filter((at): at is string => !!at);
+      setNotice({ text: times.length
+        ? `Đã hẹn ${response.data.count} bài, từ ${fmtTime(times[0])} đến ${fmtTime(times[times.length - 1])}.`
+        : `Đã đưa ${response.data.count} lượt đăng vào hàng chờ.` });
       router.refresh();
     } else {
       setNotice({ text: response.error, error: true });
@@ -61,8 +72,10 @@ export function GroupPostForm({ targets }: { targets: Array<{ id: string; code: 
     <label className="field">Nội dung bài đăng
       <textarea name="text" rows={8} maxLength={GROUP_POST_MAX_TEXT} required disabled={busy} />
     </label>
-    {!targets.length && <p className="muted">Cần một hồ sơ B đang bật và đã cấu hình phiên Facebook.</p>}
-    <button type="submit" className="primary" disabled={busy || !targets.length}>{busy ? 'Đang gửi…' : 'Đăng vào group'}</button>
+    <ScheduleFields draft={scheduleDraft} setDraft={setScheduleDraft} count={groupUrls.length} disabled={busy} />
+    {!targets.length && <p className="muted">Chưa có hồ sơ B nào được giao cho bạn, hoặc hồ sơ chưa bật và chưa cấu hình phiên Facebook. Liên hệ quản trị viên.</p>}
+    <button type="submit" className="primary" disabled={busy || !targets.length}>
+      {busy ? 'Đang gửi…' : scheduleDraft.mode === 'now' ? 'Đăng vào group' : 'Hẹn giờ đăng'}</button>
     {notice && <p className={notice.error ? 'err' : undefined} role={notice.error ? 'alert' : 'status'}>{notice.text}</p>}
   </form>;
 }

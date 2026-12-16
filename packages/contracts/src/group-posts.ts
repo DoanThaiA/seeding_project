@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { GroupPostSchedule } from './group-post-schedule';
 
 export const GROUP_POST_KIND = 'group-post';
 export const GROUP_POST_MAX_GROUPS = 20;
@@ -18,6 +19,7 @@ export const GroupPostInput = z.object({
   requestId: z.string().regex(/^[a-f0-9]{32}$/),
   groupUrls: z.array(z.string().trim().min(1).max(2000)).min(1).max(GROUP_POST_MAX_GROUPS),
   text: z.string().max(GROUP_POST_MAX_TEXT).refine(text => text.trim().length > 0, 'Nhập nội dung bài đăng.'),
+  schedule: GroupPostSchedule.default({ mode: 'now' }),
 });
 
 export const GroupPostData = GroupPostInput.pick({ requestId: true, text: true }).extend({
@@ -63,9 +65,13 @@ export interface GroupPostRun {
   permalink?: string;
   checking?: boolean;
   createdAt: string;
+  /** When the post is due (scheduled posts); null = as soon as a worker is free. */
+  scheduledAt: string | null;
   target: { code: string; name: string };
 }
 
+/** The moment a run's waiting time starts: its scheduled time, or its creation. */
+export const groupPostStart = (run: { createdAt: Date; scheduledAt?: Date | null }) => run.scheduledAt ?? run.createdAt;
 export const groupPostActive = (status: string) => ['QUEUED', 'RUNNING', 'COMMITTING'].includes(status);
 export const groupPostNeedsVerification = (status: string) => status === 'UNKNOWN' || status === 'PENDING_APPROVAL';
 export const groupPostVerificationActive = (verification: { requestedAt: string } | undefined, now: Date) =>

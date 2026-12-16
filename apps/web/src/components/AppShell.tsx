@@ -24,6 +24,7 @@ export async function AppShell({ children, session: s }: { children: ReactNode; 
             { href: '/profile-sync', label: 'Đồng bộ hồ sơ' },
             ...(can.admin(s.role) ? [{ href: '/friend-collections', label: 'Gom bạn bè' }] : []),
             ...(can.admin(s.role) ? [{ href: '/settings', label: 'Quản trị luồng' }] : []),
+            ...(can.admin(s.role) ? [{ href: '/users', label: 'Người dùng và phân quyền' }] : []),
           ]} />
           <NavLink href="/comment-scripts">Kịch bản bình luận</NavLink>
           <NavGroup label="Quản trị bài đăng" items={[
@@ -41,7 +42,7 @@ export async function AppShell({ children, session: s }: { children: ReactNode; 
           </details>
         </nav>
         <div className="who">
-          <div>{ROLE_VI[s.role] ?? s.role}</div>
+          <div>{s.username ? <a href="/account">{s.displayName ?? s.username}</a> : null} {ROLE_VI[s.role] ?? s.role}</div>
           <form action={logout}>
             <button type="submit" className="sm">Đăng xuất</button>
           </form>

@@ -19,6 +19,8 @@ import { FriendCollectionsController } from './friend-collections.controller';
 import { CommentRolesController } from './comment-roles.controller';
 import { GroupPostsController } from './group-posts.controller';
 import { HotPostsController } from './hot-posts.controller';
+import { AuthController } from './auth.controller';
+import { ToolUsersController } from './tool-users.controller';
 import { createStore } from '@seedingsys/storage';
 import { CLOCK, CONFIG, DB, STORE } from './tokens';
 
@@ -27,7 +29,7 @@ const cfg = loadConfig();
 @Module({
   controllers: [OpsController, ConfigController, ImportController, LibraryController, ProfileArtworkController,
     ProfileDetailsController, PersonasController, CommentPreviewsController, CommentScriptsController, ScheduleController, SourceProfileScanController,
-    FriendCollectionsController, CommentRolesController, GroupPostsController, HotPostsController],
+    FriendCollectionsController, CommentRolesController, GroupPostsController, HotPostsController, AuthController, ToolUsersController],
   providers: [
     { provide: CONFIG, useValue: cfg },
     { provide: DB, useValue: createDb(cfg.DATABASE_URL) },

@@ -44,3 +44,14 @@ export function GroupPostConfirmationForm({ id, pendingApproval }: { id: string;
     </form>
   </details>;
 }
+
+export function GroupPostCancelButton({ id }: { id: string }) {
+  const submit = useSubmit();
+  return <>
+    <button type="button" className="sm danger" disabled={submit.pending}
+      onClick={() => { if (confirm('Huỷ bài đăng này? Lượt dùng sẽ được hoàn lại.')) submit.run(() => bff('POST', `group-posts/${id}/cancel`)); }}>
+      {submit.pending ? 'Đang huỷ…' : 'Huỷ'}
+    </button>
+    {submit.error && <p className="err" role="alert">{submit.error}</p>}
+  </>;
+}

@@ -135,7 +135,7 @@ describe.skipIf(!executablePath)('public Facebook group publishing', () => {
     const input = { targetId, requestId: 'a'.repeat(32), text: 'Mở đầu\n\nNội dung – tiếng Việt 😀',
       groupUrls: [groupUrl('public'), 'https://m.facebook.com/groups/PUBLIC/about?ref=share', groupUrl('pending'), groupUrl('private'), groupUrl('redirect')] };
     await expect(api.start({ ...input, groupUrls: [...input.groupUrls, 'https://facebook.com.evil.example/groups/public'] }, actor)).rejects.toThrow(/Liên kết số 6/);
-    await expect(Promise.all([api.start(input, actor), api.start(input, actor)])).resolves.toEqual([{ count: 4 }, { count: 4 }]);
+    await expect(Promise.all([api.start(input, actor), api.start(input, actor)])).resolves.toEqual([{ count: 4, scheduledAt: [null, null, null, null] }, { count: 4, scheduledAt: [null, null, null, null] }]);
     expect(await harness.db.outboxEvent.count({ where: { queue: Q.GroupPost } })).toBe(4);
     await expect(api.start({ ...input, text: 'Nội dung khác' }, actor)).rejects.toThrow(/đã được dùng/);
 

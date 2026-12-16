@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { COMMENT_PREVIEW_KIND, CommentPostSnapshot } from '@seedingsys/contracts';
 import { activeKillSwitch, audit, json, lockCommentScript, Prisma, queueCommentScriptStep, tx, type Db, type Tx } from '@seedingsys/db';
 import { facebookScriptComment, facebookScriptPost, type Clock } from '@seedingsys/domain';
-import { AllowCustomerTools, Roles, type Principal } from './auth';
+import { AllowCustomerTools, chargeQuota, ownerScope, Roles, type Principal } from './auth';
 import { CLOCK, DB } from './tokens';
 import { Actor, parse } from './util';
 
@@ -14,11 +14,12 @@ const scriptInput = z.object({ name: z.string().trim().min(1).max(120), postUrl:
   replyTo: z.number().int().min(0).nullable().default(null), replyUrl: z.string().trim().max(2000).nullable().default(null),
 })).min(1).max(50) });
 
-async function readInput(db: Tx, input: z.infer<typeof scriptInput>, previous?: { postUrl: string; postSnapshot: unknown; resolvedUrl: string | null }) {
+async function readInput(db: Tx, input: z.infer<typeof scriptInput>, previous?: { postUrl: string; postSnapshot: unknown; resolvedUrl: string | null },
+  owner: string | null = null) {
   const post = facebookScriptPost(input.postUrl);
   if (!post) throw new BadRequestException('Dán liên kết trực tiếp hoặc liên kết chia sẻ đến một bài Facebook.');
   const run = input.previewId ? await db.targetBrowserRun.findFirst({ where: {
-    id: input.previewId, kind: COMMENT_PREVIEW_KIND, status: 'DONE', profileUrl: post.url.href,
+    id: input.previewId, kind: COMMENT_PREVIEW_KIND, status: 'DONE', profileUrl: post.url.href, ...(owner && { userId: owner }),
   }, select: { results: true } }) : null;
   const kept = previous?.postUrl === post.url.href;
   const snapshot = CommentPostSnapshot.safeParse(input.previewId ? run?.results : kept ? previous.postSnapshot : null).data;
@@ -48,17 +49,19 @@ export class CommentScriptsController {
   constructor(@Inject(DB) private readonly db: Db, @Inject(CLOCK) private readonly clock: Clock) {}
 
   @Get()
-  list() {
-    return this.db.commentScript.findMany({ orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], select: {
+  list(@Actor() actor?: Principal) {
+    const owner = ownerScope(actor);
+    return this.db.commentScript.findMany({ where: owner ? { userId: owner } : {}, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], select: {
       id: true, name: true, startedAt: true, steps: { select: { status: true } },
     } });
   }
 
   @Get('targets')
   @Roles('operator')
-  async targets() {
+  async targets(@Actor() actor?: Principal) {
+    const owner = ownerScope(actor);
     const accounts = await this.db.targetAccount.findMany({
-      where: { enabled: true, connector: 'fb-web', profile: { isNot: null } },
+      where: { enabled: true, archivedAt: null, connector: 'fb-web', profile: { isNot: null }, ...(owner && { ownerId: owner }) },
       orderBy: { code: 'asc' },
       select: { id: true, code: true, name: true },
     });
@@ -66,8 +69,9 @@ export class CommentScriptsController {
   }
 
   @Get(':id')
-  async get(@Param('id', ParseUUIDPipe) id: string) {
-    const script = await this.db.commentScript.findUnique({ where: { id }, include: { steps: { orderBy: { position: 'asc' },
+  async get(@Param('id', ParseUUIDPipe) id: string, @Actor() actor?: Principal) {
+    const owner = ownerScope(actor);
+    const script = await this.db.commentScript.findFirst({ where: { id, ...(owner && { userId: owner }) }, include: { steps: { orderBy: { position: 'asc' },
       include: { target: { select: { code: true, name: true } } } } } });
     if (!script) throw new NotFoundException('Không tìm thấy kịch bản.');
     return script;
@@ -78,10 +82,11 @@ export class CommentScriptsController {
   async create(@Body() body: unknown, @Actor() actor: Principal) {
     const values = parse(scriptInput, body);
     return tx(this.db, async t => {
-      const { steps, ...input } = await readInput(t, values);
-      await this.assertTargets(t, steps);
+      const owner = ownerScope(actor);
+      const { steps, ...input } = await readInput(t, values, undefined, owner);
+      await this.assertTargets(t, steps, false, owner);
       const now = this.clock.now();
-      const script = await t.commentScript.create({ data: { ...input, createdAt: now, steps: { createMany: { data: steps } } } });
+      const script = await t.commentScript.create({ data: { ...input, createdAt: now, userId: actor?.userId ?? null, steps: { createMany: { data: steps } } } });
       await audit(t, { entityType: 'comment_script', entityId: script.id, action: 'created', actor: actor.actor, at: now });
       return { id: script.id };
     });
@@ -93,9 +98,10 @@ export class CommentScriptsController {
     const { version } = parse(z.object({ version: fingerprint }), body);
     const values = parse(scriptInput, body);
     return tx(this.db, async t => {
-      const previous = await this.lockDraft(t, id, version);
-      const { steps, ...input } = await readInput(t, values, previous);
-      await this.assertTargets(t, steps);
+      const owner = ownerScope(actor);
+      const previous = await this.lockDraft(t, id, version, owner);
+      const { steps, ...input } = await readInput(t, values, previous, owner);
+      await this.assertTargets(t, steps, false, owner);
       await t.commentScriptStep.deleteMany({ where: { scriptId: id } });
       const script = await t.commentScript.update({ where: { id }, data: { ...input, version: { increment: 1 }, steps: { createMany: { data: steps } } } });
       await audit(t, { entityType: 'comment_script', entityId: id, action: 'edited', actor: actor.actor, at: this.clock.now() });
@@ -108,10 +114,12 @@ export class CommentScriptsController {
   async start(@Param('id', ParseUUIDPipe) id: string, @Body() body: unknown, @Actor() actor: Principal) {
     const { version } = parse(z.object({ version: fingerprint }), body);
     return tx(this.db, async t => {
-      await this.lockDraft(t, id, version);
+      const owner = ownerScope(actor);
+      await this.lockDraft(t, id, version, owner);
       const steps = await t.commentScriptStep.findMany({ where: { scriptId: id }, select: { targetId: true } });
-      await this.assertTargets(t, steps, true);
+      await this.assertTargets(t, steps, true, owner);
       const now = this.clock.now();
+      await chargeQuota(t, actor, 'comment-scripts', [id], now);
       if (!await queueCommentScriptStep(t, id, now)) throw new ConflictException('Chưa có bước để chạy.');
       await t.commentScript.update({ where: { id }, data: { startedAt: now } });
       await audit(t, { entityType: 'comment_script', entityId: id, action: 'started', actor: actor.actor, at: now });
@@ -129,7 +137,8 @@ export class CommentScriptsController {
     ]), body);
     return tx(this.db, async t => {
       await lockCommentScript(t, id);
-      const script = await t.commentScript.findUnique({ where: { id } });
+      const owner = ownerScope(actor);
+      const script = await t.commentScript.findFirst({ where: { id, ...(owner && { userId: owner }) } });
       const step = await t.commentScriptStep.findFirst({ where: { scriptId: id, status: { not: 'POSTED' } }, orderBy: { position: 'asc' } });
       if (!script?.startedAt || step?.id !== stepId || step.sendVersion !== input.sendVersion || !['FAILED', 'UNKNOWN'].includes(step.status)) {
         throw new ConflictException('Bước hiện tại đã thay đổi. Hãy tải lại kịch bản.');
@@ -137,7 +146,7 @@ export class CommentScriptsController {
       const now = this.clock.now();
       if (input.action === 'retry') {
         if (step.status === 'UNKNOWN' && !input.checkedMissing) throw new ConflictException('Cần xác nhận trên Facebook rằng bình luận chưa được đăng.');
-        await this.assertTargets(t, [step], true);
+        await this.assertTargets(t, [step], true, owner);
         if (!await queueCommentScriptStep(t, id, now, step.id)) throw new ConflictException('Bước đã đổi trạng thái.');
       } else {
         if (step.status !== 'UNKNOWN') throw new ConflictException('Chỉ xác nhận liên kết cho một bước chưa rõ kết quả.');
@@ -163,17 +172,18 @@ export class CommentScriptsController {
     });
   }
 
-  private async lockDraft(t: Tx, id: string, version: number) {
+  private async lockDraft(t: Tx, id: string, version: number, owner: string | null = null) {
     await lockCommentScript(t, id);
-    const script = await t.commentScript.findUnique({ where: { id } });
+    const script = await t.commentScript.findFirst({ where: { id, ...(owner && { userId: owner }) } });
     if (!script) throw new NotFoundException('Không tìm thấy kịch bản.');
     if (script.startedAt || script.version !== version) throw new ConflictException('Kịch bản đã thay đổi hoặc đã được chạy. Hãy tải lại.');
     return script;
   }
 
-  private async assertTargets(t: Tx, steps: { targetId: string }[], checkPause = false) {
+  private async assertTargets(t: Tx, steps: { targetId: string }[], checkPause = false, owner: string | null = null) {
     const ids = [...new Set(steps.map(step => step.targetId))];
-    const targets = await t.targetAccount.findMany({ where: { id: { in: ids }, enabled: true, connector: 'fb-web', profile: { isNot: null } },
+    const targets = await t.targetAccount.findMany({ where: { id: { in: ids }, enabled: true, archivedAt: null, connector: 'fb-web',
+      profile: { isNot: null }, ...(owner && { ownerId: owner }) },
       select: { id: true, code: true } });
     if (targets.length !== ids.length) throw new ConflictException('Chọn hồ sơ B đang bật và đã cấu hình phiên Facebook cho từng bước.');
     if (checkPause) for (const target of targets) {

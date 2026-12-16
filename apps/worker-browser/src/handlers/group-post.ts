@@ -1,7 +1,7 @@
 import type { PublishSession } from '@seedingsys/connectors-core';
-import { GROUP_POST_ATTEMPT_MS, GROUP_POST_KIND, GROUP_POST_RETRIES, GROUP_POST_WAIT_MS, GroupPostData,
-  GROUP_POST_VERIFY_ATTEMPT_MS, groupPostActive, groupPostNeedsVerification, groupPostVerificationActive } from '@seedingsys/contracts';
-import { accountResource, acquireLease, activeKillSwitch, assertLeaseHeld, audit, json, releaseLease, tx } from '@seedingsys/db';
+import { GROUP_POST_ATTEMPT_MS, GROUP_POST_KIND, GROUP_POST_RETRIES, GROUP_POST_WAIT_MS, GroupPostData, Q,
+  GROUP_POST_VERIFY_ATTEMPT_MS, groupPostActive, groupPostStart, groupPostNeedsVerification, groupPostVerificationActive } from '@seedingsys/contracts';
+import { accountResource, acquireLease, activeKillSwitch, assertLeaseHeld, audit, enqueue, json, releaseLease, tx } from '@seedingsys/db';
 import { facebookGroupPostLink, facebookGroupUrl, RetryLaterError } from '@seedingsys/domain';
 import type { BrowserCtx } from '../ctx';
 import { withTimeout } from '../runtime/timeout';
@@ -16,7 +16,12 @@ export async function handleGroupPost(ctx: BrowserCtx, runId: string, nodeId: st
   if (!run || !groupPostActive(run.status)) return;
 
   const target = run.target;
-  const expiresAt = +run.createdAt + GROUP_POST_WAIT_MS;
+  // A scheduled post that reached the worker early waits for its time instead of posting.
+  if (run.status === 'QUEUED' && run.scheduledAt && +run.scheduledAt > +clock.now() + 60_000) {
+    await tx(db, t => enqueue(t, Q.GroupPost, { runId }, { startAfter: run.scheduledAt! }));
+    return;
+  }
+  const expiresAt = +groupPostStart(run) + GROUP_POST_WAIT_MS;
   const failQueued = (message: string) => db.targetBrowserRun.updateMany({ where: { ...where, status: 'QUEUED' },
     data: { status: 'FAILED', message } });
   const defer = async (message: string) => {

@@ -1,4 +1,4 @@
-import { ALL_CUSTOMER_TOOLS, CUSTOMER_TOOLS, customerCanUseTool, type CustomerTool, type CustomerToolAccess } from '@seedingsys/contracts';
+import type { CustomerTool } from '@seedingsys/contracts';
 import { cookies } from 'next/headers';
 import { redirect } from 'next/navigation';
 import { cache } from 'react';
@@ -10,7 +10,12 @@ export type Role = 'admin' | 'reviewer' | 'operator' | 'viewer';
 export interface Identity {
   role: Role;
   actor: string;
-  tool?: CustomerToolAccess;
+  /** Customers only: the tools they may open. */
+  tools?: CustomerTool[];
+  /** Signed in with username + password. */
+  userId?: string;
+  username?: string;
+  displayName?: string;
 }
 
 export interface Session extends Identity {
@@ -18,9 +23,9 @@ export interface Session extends Identity {
 }
 
 export function sessionHome(identity: Identity) {
-  const access = identity.tool;
-  if (!access) return '/';
-  return `/${access === ALL_CUSTOMER_TOOLS ? CUSTOMER_TOOLS[0] : access}`;
+  const tools = identity.tools;
+  if (!tools) return '/';
+  return tools.length ? `/${tools[0]}` : '/account';
 }
 
 export class ApiError extends Error {
@@ -59,13 +64,13 @@ export const getAuthenticatedSession = cache(async (): Promise<Session> => {
 
 export async function getSession() {
   const session = await getAuthenticatedSession();
-  if (session.tool) redirect(sessionHome(session));
+  if (session.tools) redirect(sessionHome(session));
   return session;
 }
 
 export async function getToolSession(tool: CustomerTool) {
   const session = await getAuthenticatedSession();
-  if (session.tool && !customerCanUseTool(session.tool, tool)) redirect(sessionHome(session));
+  if (session.tools && !session.tools.includes(tool)) redirect(sessionHome(session));
   return session;
 }
 

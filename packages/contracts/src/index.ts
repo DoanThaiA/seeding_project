@@ -12,3 +12,4 @@ export * from './persona-insight';
 export * from './group-posts';
 export * from './customer-tools';
 export * from './hot-posts';
+export * from './group-post-schedule';

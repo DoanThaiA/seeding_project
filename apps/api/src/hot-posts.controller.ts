@@ -3,9 +3,9 @@ import { HOT_POSTS_KIND, HOT_POSTS_WAIT_MS, HotPostQuery, HotPostRun, Q } from '
 import { activeKillSwitch, enqueue, json, tx, type Db } from '@seedingsys/db';
 import { facebookPostSearchSource, type Clock } from '@seedingsys/domain';
 import { z } from 'zod';
-import { AllowCustomerTools, Roles } from './auth';
+import { AllowCustomerTools, ownerScope, Roles, type Principal } from './auth';
 import { CLOCK, DB } from './tokens';
-import { parse } from './util';
+import { Actor, parse } from './util';
 
 @Controller('comment-scripts/hot-posts')
 @AllowCustomerTools('comment-scripts')
@@ -14,7 +14,8 @@ export class HotPostsController {
   constructor(@Inject(DB) private readonly db: Db, @Inject(CLOCK) private readonly clock: Clock) {}
 
   @Post()
-  async create(@Body() body: unknown) {
+  async create(@Body() body: unknown, @Actor() actor?: Principal) {
+    const owner = ownerScope(actor);
     const { targetId, query } = parse(z.object({ targetId: z.string().uuid(), query: HotPostQuery }), body);
     if (query.action === 'posts') {
       const sources = query.sources.map(facebookPostSearchSource);
@@ -24,7 +25,7 @@ export class HotPostsController {
     return tx(this.db, async t => {
       await t.$queryRaw`SELECT id FROM target_accounts WHERE id = ${targetId}::uuid FOR UPDATE`;
       const target = await t.targetAccount.findFirst({ where: { id: targetId, archivedAt: null, enabled: true,
-        connector: 'fb-web', profile: { isNot: null } } });
+        connector: 'fb-web', profile: { isNot: null }, ...(owner && { ownerId: owner }) } });
       if (!target) throw new ConflictException('Chọn tài khoản B đang bật và đã cấu hình phiên Facebook.');
       if (await activeKillSwitch(t, { targetId, connector: target.connector })) throw new ConflictException('Tài khoản B đang tạm dừng.');
       const now = this.clock.now();
@@ -32,10 +33,11 @@ export class HotPostsController {
         status: { in: ['QUEUED', 'RUNNING'] }, createdAt: { gt: new Date(+now - HOT_POSTS_WAIT_MS) } } });
       if (active) {
         const saved = HotPostRun.parse(active.results);
-        if (saved.targetExternalId === target.externalId && JSON.stringify(saved.query) === JSON.stringify(query)) return { id: active.id };
+        if (saved.targetExternalId === target.externalId && active.userId === (actor?.userId ?? null)
+          && JSON.stringify(saved.query) === JSON.stringify(query)) return { id: active.id };
         throw new ConflictException('Tài khoản B này đang tìm bài hoặc nguồn. Hãy đợi lượt hiện tại hoàn tất.');
       }
-      const run = await t.targetBrowserRun.create({ data: { targetId, kind: HOT_POSTS_KIND, createdAt: now,
+      const run = await t.targetBrowserRun.create({ data: { targetId, kind: HOT_POSTS_KIND, createdAt: now, userId: actor?.userId ?? null,
         results: json({ query, targetExternalId: target.externalId }) }, select: { id: true } });
       await enqueue(t, Q.TargetBrowser, { runId: run.id });
       return run;
@@ -43,8 +45,9 @@ export class HotPostsController {
   }
 
   @Get(':id')
-  async get(@Param('id', ParseUUIDPipe) id: string) {
-    const run = await this.db.targetBrowserRun.findFirst({ where: { id, kind: HOT_POSTS_KIND } });
+  async get(@Param('id', ParseUUIDPipe) id: string, @Actor() actor?: Principal) {
+    const owner = ownerScope(actor);
+    const run = await this.db.targetBrowserRun.findFirst({ where: { id, kind: HOT_POSTS_KIND, ...(owner && { userId: owner }) } });
     if (!run) throw new NotFoundException('Không tìm thấy lượt tìm bài hoặc nguồn.');
     const result = HotPostRun.safeParse(run.results).data?.result;
     if (run.status === 'DONE' && result) return { status: 'DONE', result };

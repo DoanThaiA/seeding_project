@@ -6,11 +6,14 @@ import { apiGet, can, getToolSession } from '@/lib/api';
 import { fmtTime } from '@/lib/format';
 import { GroupPostConfirmationForm, GroupPostVerifyButton } from './GroupPostConfirmationForm';
 import { GroupPostForm } from './GroupPostForm';
+import { GroupPostCancelButton } from './GroupPostConfirmationForm';
 
 const statusLabels: Record<string, string> = {
-  QUEUED: 'Đang chờ', RUNNING: 'Đang mở group', COMMITTING: 'Đang gửi lên Facebook',
+  QUEUED: 'Đang chờ', CANCELED: 'Đã huỷ', RUNNING: 'Đang mở group', COMMITTING: 'Đang gửi lên Facebook',
   POSTED: 'Đã đăng', PENDING_APPROVAL: 'Chờ duyệt', UNKNOWN: 'Cần đối chiếu', FAILED: 'Chưa đăng',
 };
+
+const waiting = (run: GroupPostRun) => run.status === 'QUEUED' && !!run.scheduledAt && Date.parse(run.scheduledAt) > Date.now();
 
 export default async function GroupPostsPage() {
   const session = await getToolSession('group-posts');
@@ -24,17 +27,20 @@ export default async function GroupPostsPage() {
       <GroupPostForm targets={targets} />
       <section className="card">
         <h2>Lượt đăng gần đây</h2>
-        {runs.some(run => groupPostActive(run.status) || run.checking) && <AutoRefresh seconds={4} />}
+        {runs.some(run => (groupPostActive(run.status) && !waiting(run)) || run.checking) && <AutoRefresh seconds={4} />}
+        {runs.some(waiting) && <AutoRefresh seconds={30} />}
         {runs.length ? <div className="tw"><table>
           <thead><tr><th scope="col">Group</th><th scope="col">Trạng thái</th></tr></thead>
           <tbody>{runs.map(run => <tr key={run.id}>
             <td>
               <a href={run.groupUrl} target="_blank" rel="noreferrer">{new URL(run.groupUrl).pathname.split('/')[2]}</a>
-              <div className="muted">{run.target.code} · {fmtTime(run.createdAt)}</div>
+              <div className="muted">{run.target.code} · tạo {fmtTime(run.createdAt)}
+                {run.scheduledAt && <> · <strong>hẹn {fmtTime(run.scheduledAt)}</strong></>}</div>
               <div className="workflow-message">{run.excerpt}</div>
             </td>
             <td>
-              <Badge s={run.status === 'PENDING_APPROVAL' ? 'UNKNOWN' : run.status} text={statusLabels[run.status]} />
+              <Badge s={run.status === 'PENDING_APPROVAL' ? 'UNKNOWN' : run.status} text={waiting(run) ? 'Đã hẹn giờ' : statusLabels[run.status] ?? run.status} />
+              {run.status === 'QUEUED' && <div className="actions"><GroupPostCancelButton id={run.id} /></div>}
               {run.message && <div className="muted">{run.message}</div>}
               {run.permalink && <div><a href={run.permalink} target="_blank" rel="noreferrer">Xem bài trên Facebook</a></div>}
               {groupPostNeedsVerification(run.status) && <>
