@@ -20,6 +20,15 @@ const privateGroup = '/groups/noi-bo/';
 const fanpage = '/ca.phe';
 const hot = `${group}posts/101/`;
 const caption = 'Cà phê Đà Nẵng cuối tuần';
+const realGroup = '/groups/ca-phe-that/';
+
+/** Real Facebook: the timestamp link has no address until hovered and its visible text is scrambled. */
+function realArticle(id: string, label: string, text: string, stats: string) {
+  return `<div role="article"><h3><a href="/nguoi.dang">Người đăng</a></h3>
+    <a href="?__cft__[0]=AZx" aria-labelledby="t${id}" onmouseenter="this.href='${realGroup}posts/${id}/?__cft__[0]=AZx'"><span>S t o n s p d e r</span></a>
+    <span id="t${id}" hidden>${label}</span>
+    <div data-ad-rendering-role="story_message">${text}</div>${stats}</div>`;
+}
 
 function article(href: string, text: string, stats = '', date = '2026-12-14T04:00:00Z') {
   return `<article><h3><a href="${fanpage}">Cà Phê</a></h3><a href="${href}"><time datetime="${date}">Hôm qua</time></a>
@@ -53,6 +62,13 @@ describe.skipIf(!executablePath)('hot posts for comment scripts', () => {
       </main>`);
     } else if (url.pathname === privateGroup) {
       res.end(`<main><h1>Nội bộ</h1><p>Nhóm riêng tư</p>${article(`${privateGroup}posts/303/`, caption, '<span>9999 cảm xúc</span>')}</main>`);
+    } else if (url.pathname === realGroup) {
+      res.end(`<main><h1>Cà Phê Thật</h1><span>Nhóm Công khai · 12K thành viên</span><div role="feed">
+        ${realArticle('501', '3 giờ', caption, '<span aria-label="Tất cả cảm xúc: 320"></span><span>12 bình luận</span>')}
+        ${realArticle('502', 'Hôm qua lúc 09:15', `Hôm nay quán mở cửa sớm <span id="more502"><div role="button" tabindex="0"
+          onclick="this.parentNode.outerHTML='và có cà phê Đà Nẵng mới'">Xem thêm</div></span>`, '<span>40 bình luận</span>')}
+        ${realArticle('503', '20 tháng 11', caption, '<span>999 bình luận</span>')}
+      </div></main>`);
     } else if (url.pathname === hot) {
       res.end(`<main>${article(hot, caption)}</main>`);
     } else res.end('<main><h1>Hồ sơ B</h1></main>');
@@ -101,6 +117,14 @@ describe.skipIf(!executablePath)('hot posts for comment scripts', () => {
       await handleTargetBrowser(harness.browser, run.id, nodeId, 0);
       expect(await preview.get(run.id)).toMatchObject({ status: 'DONE', post: { url: fb + hot, caption } });
       expect(writes).toEqual([]);
+
+      const real = await api.create({ targetId, query: { action: 'posts', keyword: 'cà phê đà nẵng', days: 7, sources: [fb + realGroup] } });
+      await handleTargetBrowser(harness.browser, real.id, nodeId, 0);
+      expect(await api.get(real.id)).toMatchObject({ status: 'DONE', result: { action: 'posts', warnings: [], posts: [
+        { url: `${fb}${realGroup}posts/502/`, caption: 'Hôm nay quán mở cửa sớm và có cà phê Đà Nẵng mới', comments: 40, score: 80,
+          postedAt: '2026-12-14T02:15:00.000Z' },
+        { url: `${fb}${realGroup}posts/501/`, reactions: 320, comments: 12, score: 344, postedAt: '2026-12-15T01:00:00.000Z' },
+      ].sort((a, b) => b.score - a.score) } });
     } finally {
       await harness.close();
       if (profileRoot.startsWith(join(tmpdir(), 'hot-posts-fixture-'))) rmSync(profileRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });

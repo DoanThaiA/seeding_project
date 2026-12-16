@@ -14,6 +14,10 @@ const privateGroup = /^(?:nhóm riêng tư|private group|riêng tư|private)(?:\
 const pageLabel = /^(?:trang|page)(?:\s*[·•].*)?$|^(?:tính minh bạch của trang|page transparency)$/i;
 const emptySearch = /không (?:tìm thấy|có) kết quả|no results found|couldn.t find any results/i;
 const emptyFeed = /^(?:(?:chưa|không) có bài viết(?: nào)?|no posts(?: to show| yet)?)[.!]?$/i;
+const more = /^(?:xem thêm|see more)$/i;
+// Facebook leaves a new post's timestamp link without a usable href until it is hovered, and scrambles its text:
+// the real wording sits in the element named by aria-labelledby / aria-describedby.
+const hiddenStamp = 'a[aria-describedby],a[aria-labelledby],a[href^="#?"],a[href^="?__cft__"]';
 const day = 86_400_000;
 const maxPosts = 50;
 
@@ -92,9 +96,11 @@ function engagement(labels: string[], metric: string) {
 }
 
 async function feedCards(page: Page) {
-  return page.getByRole('main').locator(message).filter({ visible: true }).evaluateAll((bodies, { cards, message }) => {
+  return page.getByRole('main').locator(message).filter({ visible: true }).evaluateAll((bodies, { cards, message, hiddenStamp }) => {
     const ignored = '[role="dialog"],[aria-hidden="true"],[inert],[data-comment-id],[data-commentid]';
-    const linkSelector = 'a[href*="/posts/"],a[href*="/permalink/"],a[href*="story_fbid"],a[href*="/videos/"],a[href*="/reel/"],a[href*="/watch"]';
+    const linkSelector = 'a[href*="/posts/"],a[href*="/permalink/"],a[href*="story_fbid"],a[href*="multi_permalinks"],a[href*="/videos/"],a[href*="/reel/"],a[href*="/watch"],' + hiddenStamp;
+    const named = (ids: string | null) => (ids ?? '').split(/\s+/).map(id => id && document.getElementById(id)?.textContent || '').join(' ').trim();
+    let next = Number(document.body.dataset.ssHotNext ?? 0);
     const result = [];
     for (const body of bodies as HTMLElement[]) {
       if (body.parentElement?.closest(message) || body.closest(ignored)) continue;
@@ -107,15 +113,18 @@ async function feedCards(page: Page) {
         }
       }
       if (!card) continue;
+      if (!(card as HTMLElement).dataset.ssHotCard) (card as HTMLElement).dataset.ssHotCard = String(next++);
+      const id = (card as HTMLElement).dataset.ssHotCard!;
       const own = (node: Element) => !node.closest(ignored) && !body.contains(node) &&
         (!node.closest(cards) || node.closest(cards) === card);
       const links = Array.from(card.querySelectorAll<HTMLAnchorElement>(linkSelector)).filter(anchor =>
         own(anchor) && anchor.getClientRects().length && Boolean(anchor.compareDocumentPosition(body) & Node.DOCUMENT_POSITION_FOLLOWING));
       const stamps = links.map(anchor => {
+        if (anchor.matches(hiddenStamp)) anchor.dataset.ssHotStamp = id;
         const time = anchor.querySelector('time,abbr,[data-utime]');
-        const describedBy = (anchor.getAttribute('aria-describedby') ?? '').split(/\s+/).map(id => document.getElementById(id)?.textContent ?? '').join(' ');
         return { href: anchor.href, date: time?.getAttribute('datetime') ?? time?.getAttribute('data-utime') ?? '',
-          labels: [anchor.innerText, anchor.getAttribute('aria-label') ?? '', anchor.title, time?.getAttribute('title') ?? '', describedBy] };
+          labels: [named(anchor.getAttribute('aria-labelledby')), named(anchor.getAttribute('aria-describedby')),
+            anchor.getAttribute('aria-label') ?? '', anchor.title, time?.getAttribute('title') ?? '', anchor.innerText] };
       });
       const header = Array.from(card.querySelectorAll<HTMLAnchorElement>('h2 a[href],h3 a[href],h4 a[href],[role="heading"] a[href]')).find(own);
       const stats = Array.from(card.querySelectorAll<HTMLElement>('[aria-label],span,button')).flatMap(node => {
@@ -125,10 +134,40 @@ async function feedCards(page: Page) {
         const reactions = /(?:see who reacted|xem ai đã bày tỏ cảm xúc)/i.test(label) ? `${node.innerText.trim()} cảm xúc` : '';
         return [label, text, reactions].filter(Boolean);
       });
-      result.push({ caption: body.innerText.trim(), stamps, stats, author: header?.href });
+      const caption = body.innerText.trim().replace(/\s*(?:ẩn bớt|thu gọn|see less|show less)$/i, '');
+      result.push({ id, caption, stamps, stats, author: header?.href });
     }
+    document.body.dataset.ssHotNext = String(next);
     return result;
-  }, { cards, message });
+  }, { cards, message, hiddenStamp });
+}
+
+/** Opens truncated captions ("Xem thêm") so a keyword further down the post is still found. */
+async function expandCaptions(page: Page) {
+  const buttons = page.getByRole('main').locator(message).getByRole('button', { name: more }).filter({ visible: true });
+  for (let i = 0; i < 8; i++) {
+    const before = await buttons.count();
+    if (!before) return;
+    await buttons.first().click({ timeout: 800 }).catch(() => undefined);
+    await page.waitForTimeout(150);
+    if (await buttons.count() >= before) return;
+  }
+}
+
+/** Hovers the timestamp of each card so Facebook fills in the post's real address. */
+async function revealStamps(page: Page, ids: string[]) {
+  const real = /\/(?:posts|permalink|videos|reel)\/|story_fbid|multi_permalinks|\/watch/;
+  cards: for (const id of ids.slice(0, 12)) {
+    const stamps = page.locator(`[data-ss-hot-stamp="${id}"]`);
+    for (let i = 0; i < Math.min(3, await stamps.count()); i++) {
+      const stamp = stamps.nth(i);
+      await stamp.hover({ timeout: 600 }).catch(() => undefined);
+      for (let tries = 0; tries < 4; tries++) {
+        if (real.test(await stamp.getAttribute('href', { timeout: 300 }).catch(() => null) ?? '')) continue cards;
+        await page.waitForTimeout(120);
+      }
+    }
+  }
 }
 
 async function scanFeed(page: Page, origin: string, href: string, query: Extract<HotPostQuery, { action: 'posts' }>, now: Date,
@@ -184,7 +223,15 @@ async function scanFeed(page: Page, origin: string, href: string, query: Extract
   let matched = false;
   for (let pass = 0; pass < 5; pass++) {
     await checkSession();
-    for (const card of await feedCards(page)) {
+    await expandCaptions(page);
+    let found = await feedCards(page);
+    const hidden = found.filter(card => normalize(card.caption).includes(keyword) &&
+      !card.stamps.some(stamp => postLink(stamp.href, card.author)));
+    if (hidden.length) {
+      await revealStamps(page, hidden.map(card => card.id));
+      found = await feedCards(page);
+    }
+    for (const card of found) {
       if (!normalize(card.caption).includes(keyword)) continue;
       matched = true;
       for (const stamp of card.stamps) {
