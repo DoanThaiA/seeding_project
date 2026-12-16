@@ -1,3 +1,4 @@
+import Link from 'next/link';
 import { redirect } from 'next/navigation';
 import { groupPostActive, groupPostNeedsVerification, type GroupPostRun } from '@seedingsys/contracts';
 import { AutoRefresh } from '@/components/client';
@@ -22,7 +23,7 @@ export default async function GroupPostsPage() {
     '/group-posts', session.token);
 
   return <>
-    <Head title="Đăng bài vào group" />
+    <Head title="Đăng bài vào group" right={<Link className="btn" href="/group-posts/report">Báo cáo hiệu quả</Link>} />
     <div className="two">
       <GroupPostForm targets={targets} />
       <section className="card">

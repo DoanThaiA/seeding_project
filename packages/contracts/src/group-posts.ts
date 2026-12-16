@@ -76,3 +76,50 @@ export const groupPostActive = (status: string) => ['QUEUED', 'RUNNING', 'COMMIT
 export const groupPostNeedsVerification = (status: string) => status === 'UNKNOWN' || status === 'PENDING_APPROVAL';
 export const groupPostVerificationActive = (verification: { requestedAt: string } | undefined, now: Date) =>
   !!verification && +now < Date.parse(verification.requestedAt) + GROUP_POST_VERIFY_WAIT_MS;
+
+/** What a group post looks like to people, once timeouts are taken into account. */
+export const GROUP_POST_OUTCOMES = ['POSTED', 'PENDING_APPROVAL', 'SCHEDULED', 'IN_PROGRESS', 'UNKNOWN', 'FAILED', 'CANCELED'] as const;
+export type GroupPostOutcome = (typeof GROUP_POST_OUTCOMES)[number];
+export const GROUP_POST_OUTCOME_LABELS: Record<GroupPostOutcome, string> = {
+  POSTED: 'Đã đăng', PENDING_APPROVAL: 'Chờ duyệt', SCHEDULED: 'Đã hẹn giờ', IN_PROGRESS: 'Đang đăng',
+  UNKNOWN: 'Cần đối chiếu', FAILED: 'Chưa đăng', CANCELED: 'Đã huỷ',
+};
+
+export function groupPostOutcome(run: { status: string; createdAt: Date; scheduledAt?: Date | null }, now: Date): GroupPostOutcome {
+  const start = +groupPostStart(run);
+  if (run.status === 'QUEUED' && start > +now) return 'SCHEDULED';
+  if (groupPostActive(run.status)) {
+    const expired = +now >= start + GROUP_POST_WAIT_MS + (run.status === 'QUEUED' ? 0 : GROUP_POST_ATTEMPT_MS);
+    if (!expired) return 'IN_PROGRESS';
+    return run.status === 'COMMITTING' ? 'UNKNOWN' : 'FAILED';
+  }
+  return (GROUP_POST_OUTCOMES as readonly string[]).includes(run.status) ? run.status as GroupPostOutcome : 'FAILED';
+}
+
+export const GROUP_POST_REPORT_MAX_DAYS = 92;
+export const GroupPostReportQuery = z.object({
+  from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  targetId: z.string().uuid().optional(),
+  userId: z.string().uuid().optional(),
+  outcome: z.enum(GROUP_POST_OUTCOMES).optional(),
+});
+
+export type GroupPostCounts = Record<GroupPostOutcome, number> & { total: number };
+export interface GroupPostReport {
+  from: string;
+  to: string;
+  totals: GroupPostCounts;
+  /** Posted ÷ posts that have a final result (posted, pending approval, failed, unknown). */
+  successRate: number | null;
+  byDay: Array<{ day: string } & GroupPostCounts>;
+  byTarget: Array<{ id: string; code: string; name: string } & GroupPostCounts>;
+  byGroup: Array<{ url: string } & GroupPostCounts>;
+  byUser: Array<{ id: string | null; name: string } & GroupPostCounts>;
+  failures: Array<{ message: string; count: number }>;
+  posts: Array<{ id: string; groupUrl: string; excerpt: string; outcome: GroupPostOutcome; message: string | null; permalink?: string;
+    at: string; scheduledAt: string | null; target: string; user: string | null }>;
+  /** Filter choices for this viewer. */
+  targets: Array<{ id: string; code: string; name: string }>;
+  users: Array<{ id: string; name: string }>;
+}

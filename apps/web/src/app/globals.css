@@ -88,6 +88,15 @@ h2 { font-size: 15px; margin: 0 0 10px; }
 .quota-strip .out { color: var(--bad); font-weight: 600; }
 .schedule-times { display: grid; gap: 2px; max-height: 180px; overflow: auto; font-size: 13px; margin: 6px 0 10px; padding: 0; list-style: none; }
 .users-table td { vertical-align: top; }
+.outcome-bar { display: flex; height: 12px; border-radius: 4px; overflow: hidden; background: var(--panel-2); }
+.outcome-bar span { display: block; min-width: 2px; }
+.bar-col { min-width: 160px; }
+@media (max-width: 1280px) { .bar-col { display: none; } }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; color: var(--muted); margin-bottom: 8px; }
+.legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
+.chips a { padding: 3px 9px; border: 1px solid var(--line); border-radius: 999px; font-size: 13px; color: var(--text); }
+.chips a[aria-current="true"] { background: var(--info-bg); color: var(--info); border-color: var(--info); font-weight: 600; }
 input[type="checkbox"], input[type="radio"] { width: auto; margin: 0 4px 0 0; vertical-align: middle; }
 fieldset.field { border: 1px solid var(--line); border-radius: var(--radius); padding: 8px 12px 10px; }
 fieldset.field legend { padding: 0 4px; font-weight: 600; }

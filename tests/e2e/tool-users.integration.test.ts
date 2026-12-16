@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { AppConfig } from '@seedingsys/config';
-import { GROUP_POST_KIND, Q } from '@seedingsys/contracts';
+import { GROUP_POST_KIND, groupPostOutcome, Q } from '@seedingsys/contracts';
 import { quotaPeriodStart } from '@seedingsys/db';
 import { AuthGuard, type Principal } from '../../apps/api/src/auth';
 import { AuthController } from '../../apps/api/src/auth.controller';
@@ -224,5 +224,66 @@ describe('tool users: sign-in, tool permissions, quotas, scoped data and schedul
     await expect(posts.start({ targetId, requestId: requestId(), text: 'Không vừa', groupUrls: [groupUrl('f'), groupUrl('g'), groupUrl('h')],
       schedule: { mode: 'random', from: '2026-12-16T10:00', to: '2026-12-16T10:30', minGapMinutes: 20, maxGapMinutes: 30 } }, staff))
       .rejects.toThrow(/Khoảng thời gian không đủ/);
+  });
+
+  it('classifies post outcomes, including timeouts and scheduled posts', () => {
+    const now = new Date('2026-12-16T05:00:00Z');
+    const at = (iso: string) => new Date(iso);
+    expect(groupPostOutcome({ status: 'QUEUED', createdAt: at('2026-12-16T04:00:00Z'), scheduledAt: at('2026-12-16T09:00:00Z') }, now)).toBe('SCHEDULED');
+    expect(groupPostOutcome({ status: 'QUEUED', createdAt: at('2026-12-16T04:50:00Z') }, now)).toBe('IN_PROGRESS');
+    expect(groupPostOutcome({ status: 'QUEUED', createdAt: at('2026-12-16T04:00:00Z') }, now)).toBe('FAILED');
+    expect(groupPostOutcome({ status: 'COMMITTING', createdAt: at('2026-12-16T04:00:00Z') }, now)).toBe('UNKNOWN');
+    expect(groupPostOutcome({ status: 'QUEUED', createdAt: at('2026-12-16T01:00:00Z'), scheduledAt: at('2026-12-16T04:45:00Z') }, now)).toBe('IN_PROGRESS');
+    for (const status of ['POSTED', 'PENDING_APPROVAL', 'FAILED', 'UNKNOWN', 'CANCELED'] as const) {
+      expect(groupPostOutcome({ status, createdAt: at('2026-12-10T00:00:00Z') }, now)).toBe(status);
+    }
+  });
+
+  it('reports posted, pending, scheduled and failed posts by day, account, group and user, limited to the viewer', async () => {
+    const lan = await users.create({ username: 'lan', password: 'mat-khau-1', displayName: 'Lan', role: 'USER', tools: ['group-posts'] }, staff);
+    const { B1, B2 } = harness.ids.targets;
+    await users.setOwner(B1, { userId: lan.id }, staff);
+    const asLan = (await signIn('lan')).principal;
+    // Yesterday (Vietnam time): three posts by Lan with different results.
+    harness.setTime('2026-12-15T02:00:00Z');
+    await posts.start({ targetId: B1, requestId: requestId(), text: 'Hôm qua', groupUrls: [groupUrl('a'), groupUrl('b'), groupUrl('c')] }, asLan);
+    const [ra, rb, rc] = await harness.db.targetBrowserRun.findMany({ where: { kind: GROUP_POST_KIND }, orderBy: { profileUrl: 'asc' } });
+    await harness.db.targetBrowserRun.update({ where: { id: ra.id }, data: { status: 'POSTED', results: { ...(ra.results as object), permalink: groupUrl('a') + 'posts/1/' } } });
+    await harness.db.targetBrowserRun.update({ where: { id: rb.id }, data: { status: 'PENDING_APPROVAL', message: 'Facebook báo bài đang chờ quản trị viên duyệt.' } });
+    await harness.db.targetBrowserRun.update({ where: { id: rc.id }, data: { status: 'FAILED', message: 'Group yêu cầu trả lời câu hỏi.' } });
+    // Today: one staff post that never ran (timed out) and one of Lan's posts scheduled for tonight.
+    harness.setTime('2026-12-16T01:00:00Z');
+    await posts.start({ targetId: B2, requestId: requestId(), text: 'Nhân viên', groupUrls: [groupUrl('a')] }, staff);
+    await posts.start({ targetId: B1, requestId: requestId(), text: 'Tối nay', groupUrls: [groupUrl('d')],
+      schedule: { mode: 'slots', date: '2026-12-16', times: ['20:00'] } }, asLan);
+    harness.setTime('2026-12-16T03:00:00Z');
+
+    const all = await posts.report({ from: '2026-12-15', to: '2026-12-16' }, staff);
+    expect(all.totals).toMatchObject({ total: 5, POSTED: 1, PENDING_APPROVAL: 1, FAILED: 2, SCHEDULED: 1, UNKNOWN: 0 });
+    expect(all.successRate).toBe(0.25);
+    expect(all.byDay.map(day => [day.day, day.total])).toEqual([['2026-12-15', 3], ['2026-12-16', 2]]);
+    expect(all.byTarget.map(t => [t.code, t.total])).toEqual([['B1', 4], ['B2', 1]]);
+    expect(all.byGroup[0]).toMatchObject({ url: groupUrl('a'), total: 2, POSTED: 1, FAILED: 1 });
+    expect(all.byUser.map(u => [u.name, u.total])).toEqual([['Lan', 4], ['Quản trị / mã truy cập', 1]]);
+    expect(all.failures).toEqual(expect.arrayContaining([{ message: 'Lượt đăng đã hết thời gian chờ.', count: 1 },
+      { message: 'Group yêu cầu trả lời câu hỏi.', count: 1 }]));
+    expect(all.posts.find(p => p.outcome === 'POSTED')?.permalink).toBe(groupUrl('a') + 'posts/1/');
+
+    const failed = await posts.report({ from: '2026-12-15', to: '2026-12-16', outcome: 'FAILED' }, staff);
+    expect(failed.posts.map(p => p.outcome)).toEqual(['FAILED', 'FAILED']);
+    expect(failed.totals.total).toBe(5);
+    expect((await posts.report({ from: '2026-12-16', to: '2026-12-16', userId: lan.id }, staff)).totals).toMatchObject({ total: 1, SCHEDULED: 1 });
+
+    // Lan sees only her own posts and accounts, even when asking for someone else's.
+    const mine = await posts.report({ from: '2026-12-15', to: '2026-12-16', userId: '00000000-0000-0000-0000-000000000000', targetId: B2 }, asLan);
+    expect(mine.totals.total).toBe(0);
+    const own = await posts.report({ from: '2026-12-15', to: '2026-12-16' }, asLan);
+    expect(own.totals).toMatchObject({ total: 4, POSTED: 1, PENDING_APPROVAL: 1, FAILED: 1, SCHEDULED: 1 });
+    expect(own.targets.map(t => t.code)).toEqual(['B1']);
+    expect(own.byUser).toEqual([]);
+    expect(own.users).toEqual([]);
+
+    await expect(posts.report({ from: '2026-12-16', to: '2026-12-15' }, staff)).rejects.toThrow(/Ngày kết thúc/);
+    await expect(posts.report({ from: '2026-01-01', to: '2026-12-16' }, staff)).rejects.toThrow(/tối đa 92 ngày/);
   });
 });

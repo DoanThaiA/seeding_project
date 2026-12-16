@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { BadRequestException, Body, ConflictException, Controller, Get, Inject, NotFoundException, Param, ParseUUIDPipe, Post } from '@nestjs/common';
+import { BadRequestException, Body, ConflictException, Controller, Get, Inject, NotFoundException, Param, ParseUUIDPipe, Post, Query } from '@nestjs/common';
 import { GROUP_POST_ATTEMPT_MS, GROUP_POST_KIND, GROUP_POST_WAIT_MS, GroupPostConfirmation, GroupPostData, GroupPostInput, Q,
   GROUP_SEARCH_KIND, GROUP_SEARCH_WAIT_MS, GroupSearchData, GroupSearchInput, groupPostActive, groupPostNeedsVerification,
   groupPostStart, groupPostVerificationActive, GroupPostScheduleError, planGroupPostTimes, type GroupPostRun,
+  dateToVnLocal, GROUP_POST_OUTCOMES, GROUP_POST_REPORT_MAX_DAYS, groupPostOutcome, GroupPostReportQuery, vnLocalToDate,
+  type GroupPostCounts, type GroupPostOutcome, type GroupPostReport,
   type GroupSearchRun } from '@seedingsys/contracts';
 import { activeKillSwitch, audit, enqueue, json, refundToolQuota, tx, type Db, type Q as Queryable } from '@seedingsys/db';
 import { facebookGroupPostLink, facebookGroupUrl, type Clock } from '@seedingsys/domain';
@@ -59,6 +61,87 @@ export class GroupPostsController {
     runs.sort((a, b) => Number(waiting(b)) - Number(waiting(a))
       || (waiting(a) ? Date.parse(a.scheduledAt!) - Date.parse(b.scheduledAt!) : 0));
     return { targets, runs };
+  }
+
+  /** Results of group posts in a date range (Vietnam days, by scheduled time or else request time). */
+  @Get('report')
+  async report(@Query() query: Record<string, string>, @Actor() actor?: Principal): Promise<GroupPostReport> {
+    const input = parse(GroupPostReportQuery, Object.fromEntries(Object.entries(query).filter(([, value]) => value !== '')));
+    const start = vnLocalToDate(input.from);
+    const end = new Date(+vnLocalToDate(input.to) + 86_400_000);
+    if (+end <= +start) throw new BadRequestException('Ngày kết thúc phải từ ngày bắt đầu trở đi.');
+    if (+end - +start > GROUP_POST_REPORT_MAX_DAYS * 86_400_000) {
+      throw new BadRequestException(`Chỉ xem báo cáo tối đa ${GROUP_POST_REPORT_MAX_DAYS} ngày một lần.`);
+    }
+    const owner = ownerScope(actor);
+    const range = { gte: start, lt: end };
+    const [rows, targets, users] = await Promise.all([
+      this.db.targetBrowserRun.findMany({
+        where: { kind: GROUP_POST_KIND, OR: [{ scheduledAt: range }, { scheduledAt: null, createdAt: range }],
+          ...(owner ? { userId: owner } : input.userId ? { userId: input.userId } : {}),
+          ...(input.targetId && { targetId: input.targetId }) },
+        select: { id: true, status: true, message: true, profileUrl: true, results: true, createdAt: true, scheduledAt: true,
+          target: { select: { id: true, code: true, name: true } }, user: { select: { id: true, displayName: true } } },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 20_000,
+      }),
+      this.db.targetAccount.findMany({ where: { archivedAt: null, connector: 'fb-web', ...usableTargets(actor) },
+        orderBy: { code: 'asc' }, select: { id: true, code: true, name: true } }),
+      owner ? Promise.resolve([]) : this.db.toolUser.findMany({ where: { role: 'USER' }, orderBy: { username: 'asc' },
+        select: { id: true, displayName: true } }),
+    ]);
+    const now = this.clock.now();
+    const empty = (): GroupPostCounts => ({ total: 0, ...Object.fromEntries(GROUP_POST_OUTCOMES.map(o => [o, 0])) } as GroupPostCounts);
+    const totals = empty();
+    const groups = { day: new Map<string, GroupPostCounts>(), target: new Map<string, GroupPostCounts>(),
+      group: new Map<string, GroupPostCounts>(), user: new Map<string, GroupPostCounts>() };
+    const add = (map: Map<string, GroupPostCounts>, key: string, outcome: GroupPostOutcome) => {
+      const counts = map.get(key) ?? empty();
+      counts.total++;
+      counts[outcome]++;
+      map.set(key, counts);
+    };
+    const failures = new Map<string, number>();
+    const posts: GroupPostReport['posts'] = [];
+    for (const row of rows) {
+      const outcome = groupPostOutcome(row, now);
+      const at = groupPostStart(row);
+      totals.total++;
+      totals[outcome]++;
+      add(groups.day, dateToVnLocal(at).slice(0, 10), outcome);
+      add(groups.target, row.target.id, outcome);
+      add(groups.group, row.profileUrl ?? '', outcome);
+      add(groups.user, row.user?.id ?? '', outcome);
+      if (outcome === 'FAILED' || outcome === 'UNKNOWN') {
+        const message = (outcome === 'FAILED' && groupPostActive(row.status) ? 'Lượt đăng đã hết thời gian chờ.' : row.message) ?? 'Không rõ lý do';
+        failures.set(message, (failures.get(message) ?? 0) + 1);
+      }
+      if ((!input.outcome || input.outcome === outcome) && posts.length < 500) {
+        // One damaged row must not break the whole report.
+        const data = row.results as { text?: unknown; permalink?: unknown } | null;
+        const text = typeof data?.text === 'string' ? data.text : '';
+        const permalink = typeof data?.permalink === 'string' ? data.permalink : undefined;
+        posts.push({ id: row.id, groupUrl: row.profileUrl ?? '', excerpt: text.length > 120 ? `${text.slice(0, 120)}…` : text, outcome,
+          message: row.message, permalink, at: at.toISOString(), scheduledAt: row.scheduledAt?.toISOString() ?? null,
+          target: row.target.code, user: row.user?.displayName ?? null });
+      }
+    }
+    const finished = totals.POSTED + totals.PENDING_APPROVAL + totals.FAILED + totals.UNKNOWN;
+    const byTotal = <T extends { total: number }>(a: T, b: T) => b.total - a.total;
+    const targetNames = new Map(rows.map(row => [row.target.id, row.target]));
+    const userNames = new Map(rows.flatMap(row => row.user ? [[row.user.id, row.user.displayName] as const] : []));
+    return {
+      from: input.from, to: input.to, totals,
+      successRate: finished ? totals.POSTED / finished : null,
+      byDay: [...groups.day].map(([day, counts]) => ({ day, ...counts })).sort((a, b) => a.day.localeCompare(b.day)),
+      byTarget: [...groups.target].map(([id, counts]) => ({ ...targetNames.get(id)!, ...counts })).sort(byTotal),
+      byGroup: [...groups.group].map(([url, counts]) => ({ url, ...counts })).sort(byTotal).slice(0, 50),
+      byUser: owner ? [] : [...groups.user].map(([id, counts]) => ({ id: id || null,
+        name: id ? userNames.get(id) ?? id : 'Quản trị / mã truy cập', ...counts })).sort(byTotal),
+      failures: [...failures].map(([message, count]) => ({ message, count })).sort((a, b) => b.count - a.count).slice(0, 10),
+      posts,
+      targets,
+      users: users.map(user => ({ id: user.id, name: user.displayName })),
+    };
   }
 
   @Post(':id/confirm')
