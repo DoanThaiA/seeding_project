@@ -21,13 +21,17 @@ const fanpage = '/ca.phe';
 const hot = `${group}posts/101/`;
 const caption = 'Cà phê Đà Nẵng cuối tuần';
 const realGroup = '/groups/ca-phe-that/';
+const newPage = '/ca.phe.moi';
+const person = '/ban.b';
 
 /** Real Facebook: the timestamp link has no address until hovered and its visible text is scrambled. */
-function realArticle(id: string, label: string, text: string, stats: string) {
-  return `<div role="article"><h3><a href="/nguoi.dang">Người đăng</a></h3>
-    <a href="?__cft__[0]=AZx" aria-labelledby="t${id}" onmouseenter="this.href='${realGroup}posts/${id}/?__cft__[0]=AZx'"><span>S t o n s p d e r</span></a>
+function realArticle(id: string, label: string, text: string, stats: string, owner = realGroup) {
+  return `<div aria-posinset="${id}"><h3><a href="/nguoi.dang">Người đăng</a></h3>
+    <a href="?__cft__[0]=AZx" aria-labelledby="t${id}" onmouseenter="this.href='${owner}posts/${id}/?__cft__[0]=AZx'"><span>S t o n s p d e r</span></a>
     <span id="t${id}" hidden>${label}</span>
-    <div data-ad-rendering-role="story_message">${text}</div>${stats}</div>`;
+    <div data-ad-rendering-role="story_message">${text}</div>${stats}
+    <div role="article"><a href="?__cft__[0]=AZc" aria-labelledby="c${id}">x</a><span id="c${id}" hidden>1 giờ</span>
+      <div data-ad-preview="message">Bình luận cà phê Đà Nẵng</div></div></div>`;
 }
 
 function article(href: string, text: string, stats = '', date = '2026-12-14T04:00:00Z') {
@@ -68,6 +72,12 @@ describe.skipIf(!executablePath)('hot posts for comment scripts', () => {
         ${realArticle('502', 'Hôm qua lúc 09:15', `Hôm nay quán mở cửa sớm <span id="more502"><div role="button" tabindex="0"
           onclick="this.parentNode.outerHTML='và có cà phê Đà Nẵng mới'">Xem thêm</div></span>`, '<span>40 bình luận</span>')}
         ${realArticle('503', '20 tháng 11', caption, '<span>999 bình luận</span>')}
+      </div></main>`);
+    } else if (url.pathname === newPage || url.pathname === person) {
+      // Pages in the new Pages experience show no "Trang · …" label; only their profile data names the page.
+      const data = url.pathname === newPage ? '{"delegate_page_id":"100714318711862"}' : '{"delegate_page_id":null}';
+      res.end(`<script type="application/json">${data}</script><main><h2>Giới thiệu</h2><div role="feed">
+        ${realArticle('601', '2 giờ', caption, '<div role="button" aria-label="Bình luận về bài viết của Quán, 7 bình luận"></div>', `${url.pathname}/`)}
       </div></main>`);
     } else if (url.pathname === hot) {
       res.end(`<main>${article(hot, caption)}</main>`);
@@ -125,6 +135,12 @@ describe.skipIf(!executablePath)('hot posts for comment scripts', () => {
           postedAt: '2026-12-14T02:15:00.000Z' },
         { url: `${fb}${realGroup}posts/501/`, reactions: 320, comments: 12, score: 344, postedAt: '2026-12-15T01:00:00.000Z' },
       ].sort((a, b) => b.score - a.score) } });
+
+      const pages = await api.create({ targetId, query: { action: 'posts', keyword: 'cà phê', days: 7, sources: [fb + newPage, fb + person] } });
+      await handleTargetBrowser(harness.browser, pages.id, nodeId, 0);
+      expect(await api.get(pages.id)).toMatchObject({ status: 'DONE', result: { action: 'posts',
+        warnings: [`${fb}${person} · Chưa xác nhận được đây là fanpage.`],
+        posts: [{ url: expect.stringContaining(`${newPage}/posts/601`), comments: 7, score: 14, source: { kind: 'page', url: fb + newPage } }] } });
     } finally {
       await harness.close();
       if (profileRoot.startsWith(join(tmpdir(), 'hot-posts-fixture-'))) rmSync(profileRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });

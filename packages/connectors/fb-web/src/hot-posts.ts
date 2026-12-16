@@ -7,7 +7,8 @@ import { groupPostPermalink } from './group-post-receipt';
 import { findPublicGroups } from './group-search';
 import { parseViTime } from './vi-time';
 
-const cards = 'article,[role="article"],[data-pagelet^="FeedUnit"]';
+// Real group and page feeds wrap each post in a plain div carrying aria-posinset.
+const cards = 'article,[role="article"],[aria-posinset],[data-pagelet^="FeedUnit"]';
 const message = '[data-ad-preview="message"],[data-ad-comet-preview="message"],[data-ad-rendering-role="story_message"],[data-testid="post_message"],[data-post-caption]';
 const publicGroup = /^(?:nhóm công khai|public group)(?:\s*[·•].*)?$|^(?:công khai|public)\s*[·•].+$/i;
 const privateGroup = /^(?:nhóm riêng tư|private group|riêng tư|private)(?:\s*[·•].*)?$/i;
@@ -20,6 +21,8 @@ const more = /^(?:xem thêm|see more)$/i;
 const hiddenStamp = 'a[aria-describedby],a[aria-labelledby],a[href^="#?"],a[href^="?__cft__"]';
 const day = 86_400_000;
 const maxPosts = 50;
+// About 2 screens of feed per pass; 10 passes keep 5 sources inside HOT_POSTS_WAIT_MS.
+const scanPasses = 10;
 
 function webLink(href: string, origin: string) {
   if (!URL.canParse(href)) return '';
@@ -96,9 +99,12 @@ function engagement(labels: string[], metric: string) {
 }
 
 async function feedCards(page: Page) {
+  // The worker runs through tsx, whose build wraps named inner functions in __name(); the page has no such helper.
+  await page.evaluate('globalThis.__name ??= (fn) => fn');
   return page.getByRole('main').locator(message).filter({ visible: true }).evaluateAll((bodies, { cards, message, hiddenStamp }) => {
     const ignored = '[role="dialog"],[aria-hidden="true"],[inert],[data-comment-id],[data-commentid]';
-    const linkSelector = 'a[href*="/posts/"],a[href*="/permalink/"],a[href*="story_fbid"],a[href*="multi_permalinks"],a[href*="/videos/"],a[href*="/reel/"],a[href*="/watch"],' + hiddenStamp;
+    const postLinks = 'a[href*="/posts/"],a[href*="/permalink/"],a[href*="story_fbid"],a[href*="multi_permalinks"],a[href*="/videos/"],a[href*="/reel/"],a[href*="/watch"]';
+    const linkSelector = postLinks + ',' + hiddenStamp;
     const named = (ids: string | null) => (ids ?? '').split(/\s+/).map(id => id && document.getElementById(id)?.textContent || '').join(' ').trim();
     let next = Number(document.body.dataset.ssHotNext ?? 0);
     const result = [];
@@ -109,7 +115,7 @@ async function feedCards(page: Page) {
       if (!card) {
         for (let box = body.parentElement; box && !box.matches('main,[role="main"],[role="feed"]'); box = box.parentElement) {
           if (Array.from(box.querySelectorAll(message)).some(other => other !== body && !body.contains(other))) break;
-          if (box.querySelector(linkSelector)) { card = box; break; }
+          if (box.querySelector(postLinks)) { card = box; break; }
         }
       }
       if (!card) continue;
@@ -191,7 +197,11 @@ async function scanFeed(page: Page, origin: string, href: string, query: Extract
   const privacy = source.kind === 'group' ? label.or(privateLabel) : label;
   await privacy.first().waitFor({ state: 'visible', timeout: 4500 }).catch(() => undefined);
   await checkSession();
-  if (!await label.count() || (source.kind === 'group' && await privateLabel.count())) {
+  // Pages in the new Pages experience no longer show "Trang · …"; their profile data names the page they stand for.
+  const newPage = source.kind === 'page' && !await label.count() && await page.evaluate(() =>
+    Array.from(document.querySelectorAll('script[type="application/json"]')).some(script =>
+      /"delegate_page_id":"\d+"|"profile_plus_transition_path":"PAGE_/.test(script.textContent ?? '')));
+  if (!newPage && (!await label.count() || (source.kind === 'group' && await privateLabel.count()))) {
     throw new ConnectorError('AUDIENCE_MISMATCH', source.kind === 'group' ? 'Chưa xác nhận được nhóm công khai.' : 'Chưa xác nhận được đây là fanpage.');
   }
 
@@ -221,12 +231,15 @@ async function scanFeed(page: Page, origin: string, href: string, query: Extract
   const posts = new Map<string, HotPost>();
   const keyword = normalize(query.keyword);
   let matched = false;
-  for (let pass = 0; pass < 5; pass++) {
+  const hovered = new Set<string>();
+  for (let pass = 0; pass < scanPasses; pass++) {
     await checkSession();
     await expandCaptions(page);
     let found = await feedCards(page);
-    const hidden = found.filter(card => normalize(card.caption).includes(keyword) &&
+    // Hover each card once: a card whose address stays hidden must not use up later passes.
+    const hidden = found.filter(card => !hovered.has(card.id) && normalize(card.caption).includes(keyword) &&
       !card.stamps.some(stamp => postLink(stamp.href, card.author)));
+    for (const card of hidden.slice(0, 12)) hovered.add(card.id);
     if (hidden.length) {
       await revealStamps(page, hidden.map(card => card.id));
       found = await feedCards(page);
@@ -250,10 +263,16 @@ async function scanFeed(page: Page, origin: string, href: string, query: Extract
         break;
       }
     }
-    if (posts.size >= maxPosts || pass === 4 || !await bodies.count()) break;
+    if (posts.size >= maxPosts || pass === scanPasses - 1 || !await bodies.count()) break;
     await bodies.last().scrollIntoViewIfNeeded({ timeout: 1200 }).catch(() => undefined);
-    await page.evaluate(() => window.scrollBy(0, Math.round(window.innerHeight * 0.85)));
-    await page.waitForTimeout(675);
+    const moved = await page.evaluate(() => {
+      const before = window.scrollY;
+      window.scrollBy(0, Math.round(window.innerHeight * 1.7));
+      return window.scrollY > before;
+    });
+    // At the end of the feed: wait once for Facebook to load more, then stop if nothing came.
+    await page.waitForTimeout(900);
+    if (!moved && !await page.evaluate(() => window.innerHeight + window.scrollY < document.documentElement.scrollHeight - 2)) break;
   }
   return { posts, unchecked: matched && !posts.size };
 }

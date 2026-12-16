@@ -37,6 +37,10 @@ export function HotPostFinder({ reader, disabled, job, postUrl, onChoose }: {
     if (result) setWarnings(result.warnings);
   }
 
+  // Pages in the new Pages experience have no readable title on their feed; prefer the name the source was chosen by.
+  const displayName = (source: HotPostSource) => source.name !== source.url ? source.name
+    : selected.find(item => item.url === source.url)?.name ?? found?.find(item => item.url === source.url)?.name ?? source.name;
+
   function toggle(source: HotPostSource) {
     const exists = selected.some(item => item.url === source.url);
     setSourceError('');
@@ -105,7 +109,7 @@ export function HotPostFinder({ reader, disabled, job, postUrl, onChoose }: {
         <h3>{posts.length} bài phù hợp</h3>
         <p className="muted">Xếp theo cảm xúc, bình luận và lượt chia sẻ Facebook hiển thị. Dấu — là số liệu chưa đọc được.</p>
         <ul className="workflow-steps">{posts.map(post => <li key={post.url} className="workflow-step workflow-stack">
-          <strong>{post.source.name} · {fmtTime(post.postedAt)}</strong>
+          <strong>{displayName(post.source)} · {fmtTime(post.postedAt)}</strong>
           <p className="workflow-message">{post.caption}</p>
           <small className="muted">{count(post.reactions)} cảm xúc · {count(post.comments)} bình luận · {count(post.shares)} lượt chia sẻ</small>
           <div className="actions">
