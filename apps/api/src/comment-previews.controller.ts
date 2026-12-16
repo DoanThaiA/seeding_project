@@ -59,7 +59,7 @@ export class CommentPreviewsController {
   async generate(@Param('id', ParseUUIDPipe) id: string, @Body() body: unknown) {
     const { request } = parse(generationInput, body);
     if (this.config.LLM_MODE === 'fake') {
-      throw new ConflictException('Máy chủ đang ở chế độ LLM giả lập. Cần cấu hình Claude trên worker-core để tạo bằng AI.');
+      throw new ConflictException('Máy chủ đang ở chế độ LLM giả lập. Cần cấu hình Claude hoặc Cohere trên worker-core để tạo bằng AI.');
     }
     return tx(this.db, async t => {
       await t.$queryRaw`SELECT id FROM target_browser_runs WHERE id = ${id}::uuid FOR UPDATE`;

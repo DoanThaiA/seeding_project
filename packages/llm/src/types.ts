@@ -110,3 +110,5 @@ export interface LlmEditor {
 export class LlmRefusalError extends Error {}
 export class LlmBudgetExceededError extends Error {}
 export class LlmUnavailableError extends Error {}
+/** The provider keeps refusing for rate or quota reasons (e.g. a Cohere trial key: 20 calls a minute, 1,000 a month). */
+export class LlmRateLimitError extends Error {}

@@ -75,7 +75,7 @@ export async function handlePersonaInsight({ db, clock, llm, log }: CoreCtx, run
     const message = error instanceof LlmBudgetExceededError ? 'Đã hết ngân sách AI hôm nay.'
       : error instanceof LlmRefusalError ? 'AI từ chối tóm tắt hồ sơ này.'
       : error instanceof LlmUnavailableError ? 'Worker-core chưa được cấu hình LLM thật.'
-      : 'AI chưa tóm tắt được hồ sơ. Kiểm tra kết nối Claude trên worker-core hoặc thử lại.';
+      : 'AI chưa tóm tắt được hồ sơ. Kiểm tra kết nối AI (Claude/Cohere) trên worker-core hoặc thử lại.';
     log.warn({ runId, errorType: error instanceof Error ? error.name : 'Unknown' }, 'persona summary failed');
     await finish({ status: 'FAILED', message });
   }

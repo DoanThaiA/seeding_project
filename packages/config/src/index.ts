@@ -16,8 +16,11 @@ export const EnvSchema = z.object({
   SCHEDULED_PUBLISH_INTERVAL_MIN: z.coerce.number().int().min(5).max(60).optional(),
 
   // LLM gateway (only the core server holds the key)
-  LLM_MODE: z.enum(['fake', 'claude']).default('fake'),
+  LLM_MODE: z.enum(['fake', 'claude', 'cohere']).default('fake'),
   ANTHROPIC_API_KEY: z.string().optional(),
+  // LLM_MODE=cohere: Cohere Chat API v2 (a trial key allows 20 calls a minute and 1,000 a month).
+  COHERE_API_KEY: z.string().optional(),
+  LLM_COHERE_MODEL: z.string().default('command-a-03-2025'),
   LLM_EDITOR_MODEL: z.string().default('claude-opus-5-5'),
   LLM_EXCEPTION_MODEL: z.string().default('claude-opus-5-5'),
   LLM_DAILY_BUDGET_USD: z.coerce.number().positive().default(20),
@@ -67,6 +70,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   }
   // LLM_MODE=claude without ANTHROPIC_API_KEY is allowed: the SDK also resolves
   // ANTHROPIC_AUTH_TOKEN / `ant auth login` profiles / workload identity federation.
+  if (cfg.LLM_MODE === 'cohere' && !cfg.COHERE_API_KEY) throw new Error('LLM_MODE=cohere requires COHERE_API_KEY');
   if (cfg.STORAGE_DRIVER === 'r2' && !(cfg.R2_ACCOUNT_ID && cfg.R2_ACCESS_KEY_ID && cfg.R2_SECRET_ACCESS_KEY && cfg.R2_BUCKET)) {
     throw new Error('STORAGE_DRIVER=r2 requires R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET');
   }

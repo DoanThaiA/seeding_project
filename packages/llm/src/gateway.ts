@@ -11,6 +11,10 @@ const PRICES: Record<string, [number, number]> = {
   'claude-haiku-5-5': [0.1, 0.5],
   'claude-opus-4-8': [5, 25],
   'claude-sonnet-5': [2, 10],
+  // Cohere list prices; a trial key is free but capped.
+  'command-a-03-2025': [2.5, 10],
+  'command-r7b-12-2024': [0.0375, 0.15],
+  'command-r-08-2024': [0.15, 0.6],
   'fake-editor': [0, 0],
 };
 
