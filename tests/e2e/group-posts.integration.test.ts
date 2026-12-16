@@ -26,7 +26,23 @@ describe.skipIf(!executablePath)('public Facebook group publishing', () => {
   let nodeId: string;
   let profileRoot: string;
   const sent: Array<{ group: string; text: string }> = [];
-  const approved: Array<{ group: string; id: string; text: string; at: Date; author?: string; linkGroup?: string; collapsed?: boolean }> = [];
+  // live: today's Đã đăng card — scrambled relative time named by aria-labelledby, the post link appears on hover
+  // ('hover') and/or in "Xem trong nhóm" ('view'), there is no <time> element, and the author link uses a numeric group id.
+  const approved: Array<{ group: string; id: string; text: string; at: Date; author?: string; linkGroup?: string; collapsed?: boolean;
+    live?: Array<'hover' | 'view'> }> = [];
+  const relative = (at: Date) => {
+    const minutes = Math.max(0, Math.floor((Date.now() - +at) / 60_000));
+    return minutes < 60 ? `${minutes} phút` : `${Math.floor(minutes / 60)} giờ`;
+  };
+  const liveCard = (p: (typeof approved)[number]) => `
+    <section><div><a href="/groups/9${p.group.length}0042/user/${p.author ?? '12345'}/?__cft__[0]=x"><span>Tác giả</span></a>
+      <a href="/groups/${p.group}/my_posted_content/?__cft__[0]=x" aria-labelledby="time-${p.id}"
+        ${p.live!.includes('hover') ? `onmouseover="this.href='/groups/${p.group}/posts/${p.id}/?__cft__[0]=x'"` : ''}
+        >${[...'tdoesnSpro'].map(c => `<span>${c}&#x34f;</span>`).join('')}</a>
+      <span id="time-${p.id}" hidden>${relative(p.at)}, ${relative(p.at)} trước</span></div>
+      <div data-ad-rendering-role="story_message" style="white-space: pre-wrap">${escapeHtml(p.text)}</div>
+      ${p.live!.includes('view') ? `<a aria-label="Xem trong nhóm" href="/groups/${p.group}/?multi_permalinks=${p.id}&__cft__[0]=x">Xem trong nhóm</a>` : ''}
+    </section>`;
   const searches: string[] = [];
   const server = createServer(async (req, res) => {
     if (req.url === '/me') { res.writeHead(302, { Location: '/profile.php?id=12345' }); res.end(); return; }
@@ -59,7 +75,7 @@ describe.skipIf(!executablePath)('public Facebook group publishing', () => {
     if (group === 'redirect') { res.writeHead(302, { Location: '/groups/public/' }); res.end(); return; }
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     if (url.pathname.replace(/\/$/, '').endsWith('/my_posted_content')) {
-      const cards = approved.filter(p => p.group === group).map(p => `
+      const cards = approved.filter(p => p.group === group).map(p => p.live ? liveCard(p) : `
         <section><header><a href="/groups/${p.group}/user/${p.author ?? '12345'}/">Tác giả</a>
           <a href="/groups/${p.linkGroup ?? p.group}/posts/${p.id}/?tracking=verified">
             <time datetime="${p.at.toISOString()}">Vừa xong</time></a></header>
@@ -213,6 +229,39 @@ describe.skipIf(!executablePath)('public Facebook group publishing', () => {
     await handleGroupPostVerification(harness.browser, run.id, await verify(), nodeId, 0);
     expect((await api.list()).runs[0]).toMatchObject({ status: 'POSTED', checking: false, permalink: groupUrl('pending') + 'posts/567/' });
     expect(sent).toEqual([{ group: 'pending', text }]);
+  });
+
+  describe('live Đã đăng layout (scrambled time, link only on hover or in "Xem trong nhóm")', () => {
+    const pendingRun = async (requestId: string, text: string) => {
+      await api.start({ targetId, requestId, text, groupUrls: [groupUrl('pending')] }, actor);
+      const [run] = (await api.list()).runs;
+      await handleGroupPost(harness.browser, run.id, nodeId, 0);
+      expect((await api.list()).runs[0]).toMatchObject({ status: 'PENDING_APPROVAL', permalink: undefined });
+      return run.id;
+    };
+    const verify = async (runId: string) => {
+      await api.verify(runId);
+      const row = await harness.db.targetBrowserRun.findUniqueOrThrow({ where: { id: runId } });
+      await handleGroupPostVerification(harness.browser, runId, GroupPostData.parse(row.results).verification!.id, nodeId, 0);
+      return (await api.list()).runs[0];
+    };
+
+    it('hovers the timestamp named by aria-labelledby and skips a copy posted hours earlier', async () => {
+      const text = 'Bài theo giao diện Đã đăng hiện tại: giờ đăng bị xáo chữ, liên kết chỉ hiện khi rê chuột vào giờ đăng.';
+      const runId = await pendingRun('a'.repeat(32), text);
+      const at = harness.clock.now();
+      approved.push({ group: 'pending', id: '610', at: new Date(+at - 3 * 60 * 60_000), text, live: ['hover', 'view'] },
+        { group: 'pending', id: '611', at, text, live: ['hover'] });
+      expect(await verify(runId)).toMatchObject({ status: 'POSTED', permalink: groupUrl('pending') + 'posts/611/' });
+      expect(sent).toEqual([{ group: 'pending', text }]);
+    });
+
+    it('takes the post id from "Xem trong nhóm" when the timestamp keeps its placeholder link', async () => {
+      const text = 'Bài theo giao diện Đã đăng hiện tại: chỉ nút Xem trong nhóm mang mã bài viết, mốc giờ không đổi khi rê chuột.';
+      const runId = await pendingRun('b'.repeat(32), text);
+      approved.push({ group: 'pending', id: '612', at: harness.clock.now(), text, live: ['view'] });
+      expect(await verify(runId)).toMatchObject({ status: 'POSTED', permalink: groupUrl('pending') + 'posts/612/' });
+    });
   });
 
   it('honors a pause applied after enqueue and recovers an interrupted commit without posting', async () => {
