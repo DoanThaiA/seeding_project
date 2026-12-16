@@ -28,6 +28,7 @@ export const TOOL_METERS = {
   'group-posts': { tool: 'group-posts', label: 'Bài đăng vào group', unit: 'bài' },
   'comment-scripts': { tool: 'comment-scripts', label: 'Lượt chạy kịch bản bình luận', unit: 'lượt chạy' },
   'comment-ai': { tool: 'comment-scripts', label: 'Lượt tạo kịch bản bằng AI', unit: 'lượt tạo' },
+  'hot-posts': { tool: 'comment-scripts', label: 'Bài viết hot tìm được', unit: 'bài' },
 } as const satisfies Record<string, { tool: CustomerTool; label: string; unit: string }>;
 export type ToolMeter = keyof typeof TOOL_METERS;
 export const TOOL_METER_KEYS = Object.keys(TOOL_METERS) as ToolMeter[];

@@ -1,6 +1,7 @@
-import { BadRequestException, Body, ConflictException, Controller, Get, Inject, NotFoundException, Param, ParseUUIDPipe, Post } from '@nestjs/common';
+import { BadRequestException, Body, ConflictException, Controller, Get, HttpException, HttpStatus, Inject, NotFoundException, Param, ParseUUIDPipe, Post } from '@nestjs/common';
 import { HOT_POSTS_KIND, HOT_POSTS_WAIT_MS, HotPostQuery, HotPostRun, Q } from '@seedingsys/contracts';
-import { activeKillSwitch, enqueue, json, tx, type Db } from '@seedingsys/db';
+import type { QuotaPeriod } from '@seedingsys/contracts';
+import { activeKillSwitch, enqueue, json, QuotaExceededError, toolQuotaLeft, tx, type Db } from '@seedingsys/db';
 import { facebookPostSearchSource, type Clock } from '@seedingsys/domain';
 import { z } from 'zod';
 import { AllowCustomerTools, ownerScope, Roles, type Principal } from './auth';
@@ -37,8 +38,14 @@ export class HotPostsController {
           && JSON.stringify(saved.query) === JSON.stringify(query)) return { id: active.id };
         throw new ConflictException('Tài khoản B này đang tìm bài hoặc nguồn. Hãy đợi lượt hiện tại hoàn tất.');
       }
+      // Found posts count against the user's 'hot-posts' quota when the scan ends; refuse a scan with nothing left.
+      const metered = query.action === 'posts' && owner ? owner : undefined;
+      if (metered && await toolQuotaLeft(t, metered, 'hot-posts', now) === 0) {
+        const quota = await t.toolQuota.findUniqueOrThrow({ where: { userId_meter: { userId: metered, meter: 'hot-posts' } } });
+        throw new HttpException(new QuotaExceededError('hot-posts', quota.limit, quota.limit, quota.period as QuotaPeriod).message, HttpStatus.TOO_MANY_REQUESTS);
+      }
       const run = await t.targetBrowserRun.create({ data: { targetId, kind: HOT_POSTS_KIND, createdAt: now, userId: actor?.userId ?? null,
-        results: json({ query, targetExternalId: target.externalId }) }, select: { id: true } });
+        results: json({ query, targetExternalId: target.externalId, ...(metered && { quotaUserId: metered }) }) }, select: { id: true } });
       await enqueue(t, Q.TargetBrowser, { runId: run.id });
       return run;
     });

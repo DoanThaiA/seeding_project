@@ -141,6 +141,25 @@ describe.skipIf(!executablePath)('hot posts for comment scripts', () => {
       expect(await api.get(pages.id)).toMatchObject({ status: 'DONE', result: { action: 'posts',
         warnings: [`${fb}${person} · Chưa xác nhận được đây là fanpage.`],
         posts: [{ url: expect.stringContaining(`${newPage}/posts/601`), comments: 7, score: 14, source: { kind: 'page', url: fb + newPage } }] } });
+
+      // A user's 'hot-posts' quota counts the posts shown: 3 a day here, so the real group's 2 posts fit, then only 1 more, then none.
+      const user = await harness.db.toolUser.create({ data: { username: 'lan', displayName: 'Lan', passwordHash: 'x', role: 'USER',
+        tools: ['comment-scripts'], quotas: { create: { meter: 'hot-posts', period: 'DAY', limit: 3 } } } });
+      await harness.db.targetAccount.update({ where: { id: targetId }, data: { ownerId: user.id } });
+      const lan = { role: 'operator' as const, actor: 'user:lan', userId: user.id, tools: ['comment-scripts' as const] };
+      const scan = async (keyword: string) => {
+        const created = await api.create({ targetId, query: { action: 'posts', keyword, days: 7, sources: [fb + realGroup] } }, lan);
+        await handleTargetBrowser(harness.browser, created.id, nodeId, 0);
+        return api.get(created.id, lan);
+      };
+      expect(await scan('cà phê đà nẵng')).toMatchObject({ status: 'DONE', result: { posts: { length: 2 }, warnings: [] } });
+      expect(await scan('cà phê')).toMatchObject({ status: 'DONE', result: { posts: [{ url: `${fb}${realGroup}posts/501/` }],
+        warnings: [expect.stringMatching(/hạn mức 3 bài viết hot mỗi ngày: chỉ hiện 1\/2 bài/)] } });
+      await expect(api.create({ targetId, query: { action: 'posts', keyword: 'quán', days: 7, sources: [fb + realGroup] } }, lan))
+        .rejects.toMatchObject({ status: 429 });
+      expect(await harness.db.toolUsage.count({ where: { userId: user.id, meter: 'hot-posts' } })).toBe(3);
+      // Finding sources is not metered, and staff scans are not counted against the user.
+      await expect(api.create({ targetId, query: { action: 'sources', keyword: 'cà phê' } }, lan)).resolves.toMatchObject({ id: expect.any(String) });
     } finally {
       await harness.close();
       if (profileRoot.startsWith(join(tmpdir(), 'hot-posts-fixture-'))) rmSync(profileRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });

@@ -74,6 +74,26 @@ export async function consumeToolQuota(t: Tx, userId: string, meter: ToolMeter, 
   await t.toolUsage.createMany({ data: refs.map(ref => ({ userId, meter, ref, at: now })) });
 }
 
+/**
+ * Count found items against a quota after the fact (e.g. hot posts: the number is only known once the scan ends).
+ * Locks the user row, keeps at most what is left of the limit and records one usage row per kept item.
+ * Returns how many of `refs` were kept and the limit when some were dropped.
+ */
+export async function takeToolQuotaUpTo(t: Tx, userId: string, meter: ToolMeter, refs: string[], now: Date) {
+  await t.$queryRaw`SELECT id FROM tool_users WHERE id = ${userId}::uuid FOR UPDATE`;
+  const quota = await t.toolQuota.findUnique({ where: { userId_meter: { userId, meter } } });
+  const left = quota ? Math.max(0, quota.limit - await used(t, userId, meter, quota.period as QuotaPeriod, now)) : refs.length;
+  const kept = refs.slice(0, left);
+  if (kept.length) await t.toolUsage.createMany({ data: kept.map(ref => ({ userId, meter, ref, at: now })) });
+  return { kept: kept.length, limit: quota?.limit ?? null, period: (quota?.period ?? null) as QuotaPeriod | null };
+}
+
+/** How much of a meter's limit is left for a user now; null when the user has no limit for it. */
+export async function toolQuotaLeft(q: Q, userId: string, meter: ToolMeter, now: Date): Promise<number | null> {
+  const quota = await q.toolQuota.findUnique({ where: { userId_meter: { userId, meter } } });
+  return quota ? Math.max(0, quota.limit - await used(q, userId, meter, quota.period as QuotaPeriod, now)) : null;
+}
+
 /** Give units back (e.g. a scheduled post cancelled before it ran). */
 export async function refundToolQuota(q: Q, refs: string[]): Promise<number> {
   if (!refs.length) return 0;

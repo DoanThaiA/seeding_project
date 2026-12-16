@@ -111,7 +111,7 @@ async function feedCards(page: Page) {
     for (const body of bodies as HTMLElement[]) {
       if (body.parentElement?.closest(message) || body.closest(ignored)) continue;
       let card = body.closest(cards);
-      if (card?.parentElement?.closest('article,[role="article"]')) continue;
+      if (card?.parentElement?.closest('article,[role="article"],[aria-posinset]')) continue;
       if (!card) {
         for (let box = body.parentElement; box && !box.matches('main,[role="main"],[role="feed"]'); box = box.parentElement) {
           if (Array.from(box.querySelectorAll(message)).some(other => other !== body && !body.contains(other))) break;

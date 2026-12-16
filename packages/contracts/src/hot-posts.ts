@@ -29,4 +29,6 @@ export const HotPostResult = z.discriminatedUnion('action', [
 ]);
 export type HotPostResult = z.infer<typeof HotPostResult>;
 
-export const HotPostRun = z.object({ query: HotPostQuery, targetExternalId: z.string(), result: HotPostResult.optional() });
+/** quotaUserId: the signed-in user whose 'hot-posts' quota the found posts are counted against. */
+export const HotPostRun = z.object({ query: HotPostQuery, targetExternalId: z.string(), quotaUserId: z.string().uuid().optional(),
+  result: HotPostResult.optional() });

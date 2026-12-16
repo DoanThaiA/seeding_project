@@ -1,8 +1,8 @@
 import { FbWebPublishConnector, fbWebOptionsFromEnv } from '@seedingsys/connectors-fb-web';
 import { COMMENT_PREVIEW_KIND, COMMENT_PREVIEW_MS, CommentPostSnapshot, FRIEND_COLLECTION_KIND, GROUP_SEARCH_KIND, GROUP_SEARCH_WAIT_MS,
-  GroupSearchData, HOT_POSTS_KIND, HOT_POSTS_WAIT_MS, HotPostResult, HotPostRun, Q,
+  GroupSearchData, HOT_POSTS_KIND, HOT_POSTS_WAIT_MS, HotPostResult, HotPostRun, Q, QUOTA_PERIOD_LABELS,
   TARGET_HEALTH_KIND, TARGET_HEALTH_TEXT, type TargetHealthResult, type TargetHealthState } from '@seedingsys/contracts';
-import { accountResource, acquireLease, activeKillSwitch, audit, enqueue, json, releaseLease, tx } from '@seedingsys/db';
+import { accountResource, acquireLease, activeKillSwitch, audit, enqueue, json, releaseLease, takeToolQuotaUpTo, tx } from '@seedingsys/db';
 import { facebookScriptPost } from '@seedingsys/domain';
 import type { BrowserCtx } from '../ctx';
 import { withTimeout } from '../runtime/timeout';
@@ -87,7 +87,18 @@ export async function handleTargetBrowser(ctx: BrowserCtx, runId: string, nodeId
           }
           return HotPostResult.parse(await session.findHotPosts(data.query, clock.now()));
         })(), Math.min(165_000, remaining()), 'tìm bài Facebook');
-        await db.targetBrowserRun.update({ where, data: { status: 'DONE', message: null, results: json({ ...data, result }) } });
+        await tx(db, async t => {
+          if (data.quotaUserId && result.action === 'posts' && result.posts.length) {
+            // Each post shown counts once against the user's 'hot-posts' quota; keep only what the limit still allows.
+            const { kept, limit, period } = await takeToolQuotaUpTo(t, data.quotaUserId, 'hot-posts',
+              result.posts.map((_, index) => `${runId}:${index}`), clock.now());
+            if (kept < result.posts.length) {
+              result.warnings.push(`Đã đạt hạn mức ${limit} bài viết hot ${period ? QUOTA_PERIOD_LABELS[period] : ''}: chỉ hiện ${kept}/${result.posts.length} bài có điểm cao nhất. Liên hệ quản trị viên để tăng hạn mức.`);
+              result.posts = result.posts.slice(0, kept);
+            }
+          }
+          await t.targetBrowserRun.update({ where, data: { status: 'DONE', message: null, results: json({ ...data, result }) } });
+        });
       } finally {
         await withTimeout(session.close(), 10_000, 'đóng phiên tìm bài').catch(() => undefined);
       }
