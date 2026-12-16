@@ -1,6 +1,6 @@
 import { COMMENT_GENERATION_MS, COMMENT_PREVIEW_KIND, CommentPostSnapshot, GeneratedCommentDraft } from '@seedingsys/contracts';
 import { json } from '@seedingsys/db';
-import { LlmBudgetExceededError, LlmRefusalError, LlmUnavailableError } from '@seedingsys/llm';
+import { LlmBudgetExceededError, LlmRateLimitError, LlmRefusalError, LlmUnavailableError } from '@seedingsys/llm';
 import type { CoreCtx } from '../ctx';
 import { loadCommentPersonas } from './comment-personas';
 
@@ -45,7 +45,8 @@ export async function handleCommentScriptGeneration({ db, clock, llm, log }: Cor
     const message = error instanceof LlmBudgetExceededError ? 'Đã hết ngân sách AI hôm nay.'
       : error instanceof LlmRefusalError ? 'AI từ chối yêu cầu này. Hãy điều chỉnh yêu cầu hoặc soạn thủ công.'
       : error instanceof LlmUnavailableError ? 'Worker-core chưa được cấu hình LLM thật.'
-      : 'AI chưa tạo được bản nháp. Kiểm tra kết nối Claude trên worker-core hoặc thử lại.';
+      : error instanceof LlmRateLimitError ? 'AI đang hết lượt gọi (key Cohere trial: 20 lượt/phút, 1.000 lượt/tháng). Thử lại sau ít phút.'
+      : 'AI chưa tạo được bản nháp. Kiểm tra kết nối AI (Claude/Cohere) trên worker-core hoặc thử lại.';
     log.warn({ generationId: id, errorType: error instanceof Error ? error.name : 'Unknown' }, 'comment script generation failed');
     await finish({ status: 'FAILED', error: message });
   }
