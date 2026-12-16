@@ -58,6 +58,13 @@ Return a short script name and 1 to 50 ordered steps. Each step has a persona co
 Use null for a comment on the post and a zero-based index of an earlier step for a reply to that step. Use null when there is no earlier step to answer.
 Return only the structured draft.`;
 
+/**
+ * Repeated after the JSON input for models that follow the system prompt loosely (Cohere Command A answered
+ * its own questions with shifts and housing the post never mentions until the rule was restated here).
+ */
+export const COMMENT_PLAN_REMINDER = `LUẬT BẮT BUỘC: Mọi thông tin về nội dung bài (công việc, ca làm, giờ làm, lương, giá, chế độ, chỗ ở, địa điểm, thời hạn, điều kiện, liên hệ) chỉ được lấy từ post.caption ở trên hoặc từ ảnh của bài.
+Nếu bài không nói tới điều được hỏi, câu trả lời phải nói rõ là bài chưa ghi và hướng người hỏi liên hệ đúng đầu mối có trong bài. Không đoán, không viết "thường là", không tự thêm số liệu.`;
+
 export const PERSONA_PROMPT_VERSION = 'persona-v1';
 
 export const PERSONA_INSIGHT_SYSTEM = `You summarise one of the operator's own Facebook accounts so later steps can pick the right account to comment with.

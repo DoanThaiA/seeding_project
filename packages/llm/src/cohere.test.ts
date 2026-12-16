@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { CohereEditor, cohereSchema } from './cohere';
+import { COMMENT_PLAN_REMINDER } from './prompts';
 import { createEditor } from './index';
 import { CommentPlanSchema, LlmRateLimitError, type CommentPlanInput } from './types';
 
@@ -48,7 +49,10 @@ describe('CohereEditor', () => {
     expect(body.messages[0].content).toContain('Reply with one JSON object only');
     // A text-only model gets the caption and the image count, not the image itself.
     expect(typeof body.messages[1].content).toBe('string');
-    expect(JSON.parse(body.messages[1].content).post).toEqual({ caption: input.post.caption, author: input.post.author, imageCount: 1 });
+    const [json, reminder] = body.messages[1].content.split('\n\n');
+    expect(JSON.parse(json).post).toEqual({ caption: input.post.caption, author: input.post.author, imageCount: 1 });
+    // The no-invented-facts rule is restated after the data, where Command A follows it.
+    expect(reminder).toBe(COMMENT_PLAN_REMINDER.split('\n\n')[0]);
   });
 
   it('sends the post photos to a vision model as data URLs', async () => {

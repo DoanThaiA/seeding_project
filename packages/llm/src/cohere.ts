@@ -1,5 +1,5 @@
 import * as z from 'zod/v4';
-import { CAPTION_SYSTEM, COMMENT_PLAN_SYSTEM, COMMENT_ROLE_SYSTEM, EXTRACT_SYSTEM, PERSONA_INSIGHT_SYSTEM, PROMPT_VERSION, renderSource } from './prompts';
+import { CAPTION_SYSTEM, COMMENT_PLAN_REMINDER, COMMENT_PLAN_SYSTEM, COMMENT_ROLE_SYSTEM, EXTRACT_SYSTEM, PERSONA_INSIGHT_SYSTEM, PROMPT_VERSION, renderSource } from './prompts';
 import { CaptionSchema, CommentPlanSchema, CommentRoleSuggestionsSchema, FactsSchema, LlmRateLimitError, PersonaInsightSchema,
   type CommentPlanInput, type CommentRoleInput, type LlmEditor, type PersonaInsightInput, type RewriteInput, type RewriteOutput,
   type Usage } from './types';
@@ -111,7 +111,7 @@ export class CohereEditor implements LlmEditor {
     const { images = [], ...post } = input.post;
     const sent = this.vision ? images.map(image => `data:${image.mime};base64,${image.data}`) : [];
     const { parsed, usage } = await this.call(COMMENT_PLAN_SYSTEM,
-      JSON.stringify({ ...input, post: { ...post, imageCount: images.length } }), CommentPlanSchema, sent);
+      `${JSON.stringify({ ...input, post: { ...post, imageCount: images.length } })}\n\n${COMMENT_PLAN_REMINDER}`, CommentPlanSchema, sent);
     return { output: parsed, usage: [usage] };
   }
 
