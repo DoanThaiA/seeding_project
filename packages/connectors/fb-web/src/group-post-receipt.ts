@@ -7,12 +7,19 @@ const messageSelector = '[data-ad-rendering-role="story_message"],[data-ad-previ
 const cardSelector = '[role="article"],article,[data-pagelet^="FeedUnit"]';
 const expandAttr = 'data-seedingsys-group-post-expand';
 const timeAttr = 'data-seedingsys-group-post-time';
+const HOUR = 60 * 60_000;
 
 export function groupPostPermalink(href: string, base: string, group: URL, paths: Set<string>) {
   if (!URL.canParse(href, base)) return null;
   const candidate = new URL(href, base);
   const canNormalize = candidate.origin === new URL(base).origin;
   if (!canNormalize && candidate.origin !== group.origin) return null;
+  // "Xem trong nhóm" opens the group feed on one post: /groups/<group>/?multi_permalinks=<post id>
+  const shown = candidate.searchParams.get('multi_permalinks') ?? '';
+  if (/^\d{1,30}$/.test(shown) && /^\/groups\/[\w.-]+\/?$/i.test(candidate.pathname)) {
+    candidate.pathname = candidate.pathname.replace(/\/?$/, `/posts/${shown}/`);
+    candidate.search = '';
+  }
   const link = facebookGroupPostLink(canNormalize
     ? new URL(candidate.pathname + candidate.search, group.origin).href : candidate.href);
   const id = link && facebookPostId(link.url);
@@ -29,10 +36,12 @@ function inPeriod(stamps: Stamp[], period: Period) {
     return Number.isFinite(at) ? [at] : [];
   });
   if (exactTimes.length) return exactTimes.every(at => at >= +period.from && at <= +period.to);
+  // Facebook only shows relative times ("49 phút", later "3 giờ"): accept the post when the time it
+  // can stand for overlaps the send window. Day-level labels are too coarse to tell posts apart.
   return stamps.some(({ label, title }) => [title, label].some(value => {
     const parsed = value && parseViTime(value, new Date());
-    return parsed && parsed.tolMs <= 60_000 && +parsed.at >= +period.from &&
-      +parsed.at <= +period.to + parsed.tolMs;
+    return parsed && parsed.tolMs <= HOUR && +parsed.at + parsed.tolMs >= +period.from &&
+      +parsed.at - parsed.tolMs <= +period.to;
   }));
 }
 
@@ -49,18 +58,33 @@ export async function groupPostCards(page: Page, group: URL, text: string, ident
     const more = /^(?:Xem thêm|See more)$/i;
     const less = / (?:Ẩn bớt|Thu gọn|See less)$/i;
     const timeLabel = /^(?:vừa xong|bây giờ|just now|\d+\s*(?:s|p|m|h|d|giây|phút|giờ|ngày|minutes?|hours?)(?![\p{L}\p{N}])|hôm nay|hôm qua|\d{1,2} tháng)/iu;
-    const linkTime = (anchor: HTMLAnchorElement) => timeLabel.test((anchor.getAttribute('aria-label') ?? anchor.innerText).trim());
+    // Facebook scrambles the visible timestamp text; its real wording sits in the aria-labelledby element.
+    const accessibleName = (element: Element) => element.getAttribute('aria-label') ?? ((element.getAttribute('aria-labelledby') ?? '')
+      .split(/\s+/).map(id => id && document.getElementById(id)?.textContent?.trim()).filter(Boolean).join(' ') || null);
+    const linkTime = (anchor: HTMLAnchorElement) => timeLabel.test((accessibleName(anchor) ?? anchor.innerText).trim());
     const stamp = (element: Element): Stamp => ({
       exact: element.getAttribute('datetime') ?? element.getAttribute('data-utime'),
       label: (element as HTMLElement).innerText ?? '',
-      title: element.getAttribute('aria-label') ?? element.getAttribute('title'),
+      title: accessibleName(element) ?? element.getAttribute('title'),
     });
+    const postLink = (link: HTMLAnchorElement) => {
+      const url = new URL(link.href);
+      const path = url.pathname.toLowerCase();
+      return args.paths.some(groupPath => path.startsWith(groupPath + 'posts/') || path.startsWith(groupPath + 'permalink/'));
+    };
+    const viewInGroup = (link: HTMLAnchorElement) => {
+      const url = new URL(link.href);
+      return url.origin === location.origin && args.paths.includes(url.pathname.toLowerCase().replace(/\/?$/, '/'))
+        && /^\d{1,30}$/.test(url.searchParams.get('multi_permalinks') ?? '');
+    };
     const authorId = (link: HTMLAnchorElement) => {
       const url = new URL(link.href);
       if (url.origin !== location.origin) return null;
       if (url.pathname === '/profile.php') return url.searchParams.get('id');
-      const member = /^(\/groups\/[\w.-]+\/)user\/([\w.]+)\/?$/i.exec(url.pathname);
-      if (member) return args.paths.includes(member[1].toLowerCase()) ? member[2] : null;
+      // A group with a vanity name still links its members under the numeric group id, so any group is accepted here;
+      // the post link itself must still belong to the chosen group.
+      const member = /^\/groups\/[\w.-]+\/user\/([\w.]+)\/?$/i.exec(url.pathname);
+      if (member) return member[1];
       return /^\/(?:people\/[^/]+\/)?([\w.]+)\/?$/.exec(url.pathname)?.[1];
     };
 
@@ -88,11 +112,11 @@ export async function groupPostCards(page: Page, group: URL, text: string, ident
             if (expand.length === 1) expand[0].setAttribute(args.expandAttr, '');
           } else {
             const stamps = Array.from(card.querySelectorAll('time[datetime],abbr[data-utime],span[data-utime]'))
-              .filter(el => visible(el) && !body.contains(el) && !!(el.compareDocumentPosition(body) & Node.DOCUMENT_POSITION_FOLLOWING)).map(stamp);
-            const links = headerLinks.filter(link => {
-              const path = new URL(link.href).pathname.toLowerCase();
-              return args.paths.some(groupPath => path.startsWith(groupPath + 'posts/') || path.startsWith(groupPath + 'permalink/'));
-            });
+              .filter(el => visible(el) && !body.contains(el) && !!(el.compareDocumentPosition(body) & Node.DOCUMENT_POSITION_FOLLOWING)).map(stamp)
+              .concat(headerLinks.filter(linkTime).map(stamp));
+            // "Xem trong nhóm" sits below the post in the Đã đăng list and needs no hover to carry the post id.
+            const links = headerLinks.filter(postLink).concat(Array.from(card.querySelectorAll<HTMLAnchorElement>('a[href]'))
+              .filter(link => visible(link) && !body.contains(link) && viewInGroup(link)));
             if (links.length) {
               rows.push(...links.map(link => ({ href: link.href, stamps: [...stamps, stamp(link)] })));
               break;
