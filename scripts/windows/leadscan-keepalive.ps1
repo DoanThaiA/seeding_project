@@ -46,6 +46,7 @@ function Save-State($tunnelPid, $workerPid) {
 $tunnel = $null
 $tunnelPid = $null
 $workerPid = $null
+$stateSaved = $false
 Write-Log "keepalive started (PID $PID, root $Root)"
 while (-not (Test-Path $stopFile)) {
   try {
@@ -75,6 +76,15 @@ while (-not (Test-Path $stopFile)) {
       $workerPid = $w.Id
       Write-Log "worker started (PID $workerPid), log $base.stdout.log"
       Save-State $tunnelPid $workerPid
+      $stateSaved = $true
+    }
+    if (-not $stateSaved) {
+      # Started while a tunnel and worker were already running (e.g. after this script was killed): adopt them.
+      if (-not $tunnelPid) { $tunnelPid = (Get-NetTCPConnection -LocalPort $LocalPort -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1).OwningProcess }
+      $workerPid = (Get-Worker | Select-Object -First 1).ProcessId
+      Write-Log "using running tunnel (ssh PID $tunnelPid) and worker (PID $workerPid)"
+      Save-State $tunnelPid $workerPid
+      $stateSaved = $true
     }
   } catch {
     Write-Log "check failed: $($_.Exception.Message)"
