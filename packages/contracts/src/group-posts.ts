@@ -7,7 +7,8 @@ export const GROUP_POST_MAX_TEXT = 10_000;
 export const GROUP_POST_WAIT_MS = 30 * 60_000;
 export const GROUP_POST_ATTEMPT_MS = 3 * 60_000;
 export const GROUP_POST_RETRIES = 60;
-export const GROUP_POST_VERIFY_WAIT_MS = 5 * 60_000;
+// A recheck waits behind the account's other rechecks (one at a time, up to GROUP_POST_RETRIES x 30 s).
+export const GROUP_POST_VERIFY_WAIT_MS = 30 * 60_000;
 export const GROUP_POST_VERIFY_ATTEMPT_MS = 90_000;
 export const GROUP_SEARCH_KIND = 'group-search';
 export const GROUP_SEARCH_WAIT_MS = 4 * 60_000;
