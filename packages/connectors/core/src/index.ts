@@ -206,7 +206,8 @@ export interface PublishSession {
   findPublicGroups?(keyword: string): Promise<GroupSearchResult[]>;
   findHotPosts?(query: HotPostQuery, now: Date): Promise<HotPostResult>;
   postToGroup?(input: { group: URL; text: string }, beforeSubmit: () => Promise<void>): Promise<GroupPostReceipt>;
-  findPublishedGroupPost?(input: { group: URL; text: string; from: Date; to: Date }): Promise<string | null>;
+  /** `exclude`: post ids already linked to other sends, so an identical post is not claimed twice. */
+  findPublishedGroupPost?(input: { group: URL; text: string; from: Date; to: Date; exclude?: string[] }): Promise<string | null>;
   postComment?(input: { post: URL; parentId?: string; text: string }, beforeSubmit: () => Promise<void>): Promise<{ externalId: string; permalink: string } | null>;
   resolveCommentPost?(share: URL): Promise<URL>;
   readCommentPost?(link: URL): Promise<CommentPostSnapshot>;

@@ -28,19 +28,45 @@ describe.skipIf(!executablePath)('public Facebook group publishing', () => {
   const sent: Array<{ group: string; text: string }> = [];
   // live: today's Đã đăng card — scrambled relative time named by aria-labelledby, the post link appears on hover
   // ('hover') and/or in "Xem trong nhóm" ('view'), there is no <time> element, and the author link uses a numeric group id.
+  // rich: emoji drawn as <img alt>, one block per line and no whitespace between blocks (innerText loses the emoji, textContent
+  // joins "25%Bạn"); late: approved more than a day ago, so the label is only "15 tháng 12" and aria-describedby has the full time.
   const approved: Array<{ group: string; id: string; text: string; at: Date; author?: string; linkGroup?: string; collapsed?: boolean;
-    live?: Array<'hover' | 'view'> }> = [];
+    live?: Array<'hover' | 'view'>; rich?: boolean; late?: boolean }> = [];
   const relative = (at: Date) => {
     const minutes = Math.max(0, Math.floor((Date.now() - +at) / 60_000));
     return minutes < 60 ? `${minutes} phút` : `${Math.floor(minutes / 60)} giờ`;
   };
+  const richHtml = (text: string) => text.split('\n').filter(Boolean).map(line => `<div dir="auto">${escapeHtml(line)
+    .replace(/\p{Extended_Pictographic}\ufe0f?/gu, emoji => `<img alt="${emoji}" src="data:," width="16" height="16">`)}</div>`).join('');
+  const vnParts = (at: Date) => {
+    const vn = new Date(+at + 7 * 60 * 60_000);
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return { day: vn.getUTCDate(), month: vn.getUTCMonth() + 1, year: vn.getUTCFullYear(), time: `${pad(vn.getUTCHours())}:${pad(vn.getUTCMinutes())}` };
+  };
+  const stampLabel = (p: (typeof approved)[number]) => {
+    if (!p.late) return `${relative(p.at)}, ${relative(p.at)} trước`;
+    const { day, month } = vnParts(p.at);
+    return `${day} tháng ${month}`;
+  };
+  const stampDescription = (p: (typeof approved)[number]) => {
+    const { day, month, year, time } = vnParts(p.at);
+    return `Thứ Hai, ${day} Tháng ${month}, ${year} lúc ${time}`;
+  };
+  const liveBody = (p: (typeof approved)[number]) => {
+    if (!p.rich) return `<div data-ad-rendering-role="story_message" style="white-space: pre-wrap">${escapeHtml(p.text)}</div>`;
+    const full = JSON.stringify(richHtml(p.text) + '<div role="button">Ẩn bớt</div>');
+    const head = p.collapsed ? richHtml(p.text.split('\n').filter(Boolean).slice(0, 2).join('\n'))
+      + `<div>…<div role="button" onclick='this.closest("[data-ad-rendering-role]").innerHTML=${escapeHtml(full)}'>Xem thêm</div></div>`
+      : richHtml(p.text);
+    return `<div data-ad-rendering-role="story_message">${head}</div>`;
+  };
   const liveCard = (p: (typeof approved)[number]) => `
     <section><div><a href="/groups/9${p.group.length}0042/user/${p.author ?? '12345'}/?__cft__[0]=x"><span>Tác giả</span></a>
-      <a href="/groups/${p.group}/my_posted_content/?__cft__[0]=x" aria-labelledby="time-${p.id}"
+      <a href="/groups/${p.group}/my_posted_content/?__cft__[0]=x" aria-labelledby="time-${p.id}" aria-describedby="date-${p.id}"
         ${p.live!.includes('hover') ? `onmouseover="this.href='/groups/${p.group}/posts/${p.id}/?__cft__[0]=x'"` : ''}
         >${[...'tdoesnSpro'].map(c => `<span>${c}&#x34f;</span>`).join('')}</a>
-      <span id="time-${p.id}" hidden>${relative(p.at)}, ${relative(p.at)} trước</span></div>
-      <div data-ad-rendering-role="story_message" style="white-space: pre-wrap">${escapeHtml(p.text)}</div>
+      <span id="time-${p.id}" hidden>${stampLabel(p)}</span><span id="date-${p.id}" hidden>${stampDescription(p)}</span></div>
+      ${liveBody(p)}
       ${p.live!.includes('view') ? `<a aria-label="Xem trong nhóm" href="/groups/${p.group}/?multi_permalinks=${p.id}&__cft__[0]=x">Xem trong nhóm</a>` : ''}
     </section>`;
   const searches: string[] = [];
@@ -254,6 +280,33 @@ describe.skipIf(!executablePath)('public Facebook group publishing', () => {
         { group: 'pending', id: '611', at, text, live: ['hover'] });
       expect(await verify(runId)).toMatchObject({ status: 'POSTED', permalink: groupUrl('pending') + 'posts/611/' });
       expect(sent).toEqual([{ group: 'pending', text }]);
+    });
+
+    it('matches a post with emoji images and joined paragraphs that an admin approved two days after it was sent', async () => {
+      const text = '🔥 TUYỂN KOC: HOA HỒNG LÊN TỚI 25%!\n\nBạn làm review, quay video hay livestream? Về team ngay! 🤝\n'
+        + '💰 Hoa hồng cho KOC lên tới 25%\n✨ Hàng chất, giá tốt, làm việc trực tiếp không qua trung gian.';
+      const runId = await pendingRun('c'.repeat(32), text);
+      const sentAt = harness.clock.now();
+      harness.advance(2 * 24 * 60 * 60_000);
+      approved.push(
+        { group: 'pending', id: '639', at: new Date(+sentAt - 24 * 60 * 60_000), text, live: ['view'], rich: true, late: true },
+        { group: 'pending', id: '640', at: new Date(+sentAt + 26 * 60 * 60_000), text, live: ['view'], rich: true, collapsed: true, late: true },
+      );
+      expect(await verify(runId)).toMatchObject({ status: 'POSTED', permalink: groupUrl('pending') + 'posts/640/' });
+      expect(sent).toEqual([{ group: 'pending', text }]);
+    });
+
+    it('skips a post already linked to another send of the same text to the group', async () => {
+      const text = 'Cùng một nội dung gửi hai lần vào một group: mỗi lượt gửi chỉ được nhận một bài, bài đã gán cho lượt kia thì bỏ qua.';
+      const first = await pendingRun('d'.repeat(32), text);
+      await api.start({ targetId, requestId: 'e'.repeat(32), text, groupUrls: [groupUrl('pending')] }, actor);
+      const second = (await api.list()).runs.find(run => run.id !== first)!.id;
+      await handleGroupPost(harness.browser, second, nodeId, 0);
+      await api.confirm(second, { status: 'POSTED', permalink: groupUrl('pending') + 'posts/650/' }, actor);
+      const at = harness.clock.now();
+      approved.push({ group: 'pending', id: '650', at, text, live: ['view'] }, { group: 'pending', id: '651', at, text, live: ['view'] });
+      await verify(first);
+      expect((await api.list()).runs.find(run => run.id === first)).toMatchObject({ status: 'POSTED', permalink: groupUrl('pending') + 'posts/651/' });
     });
 
     it('takes the post id from "Xem trong nhóm" when the timestamp keeps its placeholder link', async () => {

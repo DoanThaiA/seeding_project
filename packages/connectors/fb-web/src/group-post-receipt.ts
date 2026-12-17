@@ -27,7 +27,7 @@ export function groupPostPermalink(href: string, base: string, group: URL, paths
 }
 
 type Period = { from: Date; to: Date };
-type Stamp = { exact: string | null; label: string; title: string | null };
+type Stamp = { exact: string | null; label: string; title: string | null; described?: string | null };
 
 function inPeriod(stamps: Stamp[], period: Period) {
   const exactTimes = stamps.flatMap(({ exact }) => {
@@ -38,7 +38,7 @@ function inPeriod(stamps: Stamp[], period: Period) {
   if (exactTimes.length) return exactTimes.every(at => at >= +period.from && at <= +period.to);
   // Facebook only shows relative times ("49 phút", later "3 giờ"): accept the post when the time it
   // can stand for overlaps the send window. Day-level labels are too coarse to tell posts apart.
-  return stamps.some(({ label, title }) => [title, label].some(value => {
+  return stamps.some(({ label, title, described }) => [described, title, label].some(value => {
     const parsed = value && parseViTime(value, new Date());
     return parsed && parsed.tolMs <= HOUR && +parsed.at + parsed.tolMs >= +period.from &&
       +parsed.at - parsed.tolMs <= +period.to;
@@ -54,6 +54,15 @@ export async function groupPostCards(page: Page, group: URL, text: string, ident
     messageSelector: string; cardSelector: string; expandAttr: string; timeAttr: string }) => {
     const normalize = (value: string) => value.normalize('NFC').replace(/[\u00ad\u200b-\u200f\u2060\ufeff]/g, '').replace(/\s+/g, ' ').trim();
     const expected = normalize(args.text);
+    // Facebook draws emoji as images and joins paragraphs without a space ("25%Bạn"), so text is compared
+    // with the emoji put back from their alt text and with all whitespace removed.
+    const compact = (value: string) => normalize(value).replace(/\s+/g, '');
+    const expectedCompact = compact(args.text);
+    const withEmoji = (element: Element) => {
+      const copy = element.cloneNode(true) as Element;
+      for (const img of Array.from(copy.querySelectorAll('img[alt]'))) img.replaceWith(img.getAttribute('alt')!);
+      return copy.textContent ?? '';
+    };
     const visible = (element: Element) => !!element.getClientRects().length && !element.closest('[aria-hidden="true"],[inert]');
     const more = /^(?:Xem thêm|See more)$/i;
     const less = / (?:Ẩn bớt|Thu gọn|See less)$/i;
@@ -62,10 +71,15 @@ export async function groupPostCards(page: Page, group: URL, text: string, ident
     const accessibleName = (element: Element) => element.getAttribute('aria-label') ?? ((element.getAttribute('aria-labelledby') ?? '')
       .split(/\s+/).map(id => id && document.getElementById(id)?.textContent?.trim()).filter(Boolean).join(' ') || null);
     const linkTime = (anchor: HTMLAnchorElement) => timeLabel.test((accessibleName(anchor) ?? anchor.innerText).trim());
+    // After a day the label only says "15 tháng 12"; the full date and time ("Thứ Hai, 15 tháng 12, 2026 lúc 14:44")
+    // sits in the element named by aria-describedby.
+    const described = (element: Element) => (element.getAttribute('aria-describedby') ?? '')
+      .split(/\s+/).map(id => id && document.getElementById(id)?.textContent?.trim()).filter(Boolean).join(' ') || null;
     const stamp = (element: Element): Stamp => ({
       exact: element.getAttribute('datetime') ?? element.getAttribute('data-utime'),
       label: (element as HTMLElement).innerText ?? '',
       title: accessibleName(element) ?? element.getAttribute('title'),
+      described: described(element),
     });
     const postLink = (link: HTMLAnchorElement) => {
       const url = new URL(link.href);
@@ -95,11 +109,11 @@ export async function groupPostCards(page: Page, group: URL, text: string, ident
     const rows: { href: string; stamps: Stamp[] }[] = [];
     for (const body of nodes.filter(node => !nodes.some(other => other !== node && other.contains(node)))) {
       const visibleText = normalize((body as HTMLElement).innerText);
-      const copy = body.cloneNode(true) as Element;
-      for (const img of Array.from(copy.querySelectorAll('img[alt]'))) img.replaceWith(img.getAttribute('alt')!);
-      const full = visibleText.replace(less, '') === expected || normalize(copy.textContent ?? '').replace(less, '') === expected;
-      const short = visibleText.replace(/\s*(?:…|\.\.\.)?\s*(?:Xem thêm|See more)$/i, '').trimEnd();
-      if (!full && (short.length < 32 || !expected.startsWith(short))) continue;
+      const emojiText = normalize(withEmoji(body));
+      const full = [visibleText, emojiText].some(value => value.replace(less, '') === expected
+        || compact(value).replace(/(?:Ẩnbớt|Thugọn|Seeless)$/i, '') === expectedCompact);
+      const short = compact(emojiText).replace(/(?:…|\.\.\.)?(?:Xemthêm|Seemore)$/i, '');
+      if (!full && (short.length < 32 || !expectedCompact.startsWith(short))) continue;
       const boundary = body.closest(args.cardSelector);
       for (let card = body.parentElement; card && !card.matches('main,[role="main"],[role="feed"]'); card = card.parentElement) {
         if (Array.from(card.querySelectorAll(args.messageSelector)).some(other => !body.contains(other) && !other.contains(body) && visible(other))) break;

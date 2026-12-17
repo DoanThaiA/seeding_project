@@ -305,10 +305,11 @@ export class FbWebSession implements PublishSession {
     return postToGroup(this.page, this.opts.baseUrl, group, text, identity, () => this.requireFacebookSession(), beforeSubmit);
   }
 
-  async findPublishedGroupPost({ group, text, from, to }: Parameters<NonNullable<PublishSession['findPublishedGroupPost']>>[0]) {
+  async findPublishedGroupPost({ group, text, from, to, exclude }: Parameters<NonNullable<PublishSession['findPublishedGroupPost']>>[0]) {
     const identity = this.checkedIdentity;
     if (!identity) throw new ConnectorError('WRONG_IDENTITY', 'Cần xác minh hồ sơ Facebook trước khi kiểm tra bài đã đăng.');
-    return findPublishedGroupPost(this.page, this.opts.baseUrl, group, text, identity, { from, to }, () => this.requireFacebookSession());
+    return findPublishedGroupPost(this.page, this.opts.baseUrl, group, text, identity, { from, to }, () => this.requireFacebookSession(),
+      undefined, new Set(exclude ?? []));
   }
 
   async replaceProfilePhoto({ kind, externalId, file, beforeSave }: Parameters<NonNullable<PublishSession['replaceProfilePhoto']>>[0]) {

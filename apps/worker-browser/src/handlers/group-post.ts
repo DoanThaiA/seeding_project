@@ -2,7 +2,7 @@ import type { PublishSession } from '@seedingsys/connectors-core';
 import { GROUP_POST_ATTEMPT_MS, GROUP_POST_KIND, GROUP_POST_RETRIES, GROUP_POST_WAIT_MS, GroupPostData, Q,
   GROUP_POST_VERIFY_ATTEMPT_MS, groupPostActive, groupPostStart, groupPostNeedsVerification, groupPostVerificationActive } from '@seedingsys/contracts';
 import { accountResource, acquireLease, activeKillSwitch, assertLeaseHeld, audit, enqueue, json, releaseLease, tx } from '@seedingsys/db';
-import { facebookGroupPostLink, facebookGroupUrl, RetryLaterError } from '@seedingsys/domain';
+import { facebookGroupPostLink, facebookGroupUrl, facebookPostId, RetryLaterError } from '@seedingsys/domain';
 import type { BrowserCtx } from '../ctx';
 import { withTimeout } from '../runtime/timeout';
 
@@ -157,9 +157,17 @@ export async function handleGroupPostVerification(ctx: BrowserCtx, runId: string
       if (!session?.findPublishedGroupPost || !(await session.checkIdentity(target.externalId)).ok) {
         throw new Error('Hồ sơ B cần đăng nhập đúng tài khoản Facebook.');
       }
+      // A post that waited for approval shows the time an admin approved it, which can be days after it was sent:
+      // look from the send up to now, and skip posts already linked to the account's other sends to this group.
       const from = data.submittedAt ? Date.parse(data.submittedAt) - 1000 : +run.createdAt - 1000;
-      const to = data.submittedAt ? from + 2 * 60_000 : from + GROUP_POST_WAIT_MS + GROUP_POST_ATTEMPT_MS;
-      return session.findPublishedGroupPost({ group, text: data.text, from: new Date(from), to: new Date(to) });
+      const others = await db.targetBrowserRun.findMany({ select: { results: true },
+        where: { kind: GROUP_POST_KIND, targetId: target.id, profileUrl: run.profileUrl, status: 'POSTED', id: { not: run.id } } });
+      const exclude = others.flatMap(({ results }) => {
+        const href = (results as { permalink?: unknown } | null)?.permalink;
+        const id = typeof href === 'string' && URL.canParse(href) ? facebookPostId(new URL(href)) : null;
+        return id ? [id] : [];
+      });
+      return session.findPublishedGroupPost({ group, text: data.text, from: new Date(from), to: clock.now(), exclude });
     })(), 50_000, 'kiểm tra bài đã đăng');
     const link = permalink && facebookGroupPostLink(permalink);
     await tx(db, async t => {
