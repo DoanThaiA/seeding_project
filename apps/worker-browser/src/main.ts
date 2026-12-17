@@ -24,6 +24,8 @@ import { handleProfileArtwork } from './handlers/profile-artwork';
 import { handleApplyProfileArtwork } from './handlers/apply-profile-artwork';
 import { handleApplyProfileBio, handleProfileDetails } from './handlers/profile-details';
 
+const HEARTBEAT_GIVE_UP_MS = 3 * 60_000;
+
 async function main() {
   const cfg = loadConfig();
   initObservability('worker-browser', cfg.SENTRY_DSN, cfg.APP_ENV);
@@ -104,8 +106,21 @@ async function main() {
   }
   await work(boss, Q.AgentRecover, 1, log, (p) => handleAgentRecover(ctx, p));
 
+  // A worker that cannot reach the database for HEARTBEAT_GIVE_UP_MS exits, so its supervisor
+  // (scripts/windows/leadscan-keepalive.ps1, or the container restart policy) starts a fresh one
+  // with new connections instead of leaving a process that looks alive but takes no jobs.
+  let lastBeat = Date.now();
   const hb = setInterval(() => {
-    void db.workerNode.update({ where: { id: node.id }, data: { lastHeartbeatAt: clock.now() } }).catch((err) => log.error({ err }, 'heartbeat failed'));
+    void db.workerNode.update({ where: { id: node.id }, data: { lastHeartbeatAt: clock.now() } }).then(() => {
+      lastBeat = Date.now();
+    }, (err) => {
+      const downMs = Date.now() - lastBeat;
+      log.error({ err, downMs }, 'heartbeat failed');
+      if (downMs >= HEARTBEAT_GIVE_UP_MS) {
+        log.fatal({ downMs }, 'database unreachable for too long: exiting so the supervisor restarts the worker');
+        process.exit(1);
+      }
+    });
   }, 20_000);
 
   log.info({ env: cfg.APP_ENV, node: nodeName }, 'worker-browser started');
