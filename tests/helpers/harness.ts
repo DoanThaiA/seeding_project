@@ -68,6 +68,7 @@ export async function createHarness(opts: { codes?: number[]; start?: string } =
     actor: 'test-browser',
     registry,
     store,
+    sharedStore: store,
     tmpDir: join(storeDir, 'tmp'),
     ...DEFAULT_BROWSER_SETTINGS,
     // Real-time timeouts are long so a "hung" step behaves like a dead worker in tests.

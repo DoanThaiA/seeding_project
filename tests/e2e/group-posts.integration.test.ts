@@ -25,7 +25,7 @@ describe.skipIf(!executablePath)('public Facebook group publishing', () => {
   let targetId: string;
   let nodeId: string;
   let profileRoot: string;
-  const sent: Array<{ group: string; text: string }> = [];
+  const sent: Array<{ group: string; text: string; images?: string[] }> = [];
   // live: today's Đã đăng card — scrambled relative time named by aria-labelledby, the post link appears on hover
   // ('hover') and/or in "Xem trong nhóm" ('view'), there is no <time> element, and the author link uses a numeric group id.
   // rich: emoji drawn as <img alt>, one block per line and no whitespace between blocks (innerText loses the emoji, textContent
@@ -93,7 +93,8 @@ describe.skipIf(!executablePath)('public Facebook group publishing', () => {
       const chunks: Buffer[] = [];
       for await (const chunk of req) chunks.push(chunk);
       const text = Buffer.concat(chunks).toString('utf8');
-      sent.push({ group, text });
+      const images = req.headers['x-images'] ? String(req.headers['x-images']).split(',') : [];
+      sent.push({ group, text, ...(images.length && { images }) });
       if (group === 'silent_success') approved.push({ group, id: '463', text, at: new Date(), collapsed: true });
       res.end('ok');
       return;
@@ -121,9 +122,23 @@ describe.skipIf(!executablePath)('public Facebook group publishing', () => {
     res.end(`<!doctype html><main><h1>Group ${group}</h1><p>${group === 'private' ? 'Nhóm riêng tư' : 'Nhóm công khai'}</p>
       <button onclick="document.querySelector('dialog').showModal()">Bạn viết gì đi...</button>
       <dialog aria-label="Tạo bài viết"><div role="textbox" contenteditable="true" style="min-height:30px"></div>
+      <div id="photos"></div><div aria-label="Ảnh/video" role="button" onclick="addPhotos()">🖼</div>
       <button onclick="submit()">Đăng</button></dialog><div id="receipt" role="status"></div></main>
-      <script>async function submit() {
-        await fetch(location.pathname, { method:'POST', body: document.querySelector('[role=textbox]').innerText });
+      <script>let files = [];
+      function addPhotos() {
+        const input = Object.assign(document.createElement('input'), { type: 'file', multiple: true, accept: 'image/*,image/heif,image/heic' });
+        input.style.display = 'none';
+        input.onchange = () => { files = Array.from(input.files);
+          const post = Array.from(document.querySelectorAll('dialog button')).find(button => button.textContent === 'Đăng');
+          post.disabled = true;
+          setTimeout(() => { post.disabled = false;
+            document.querySelector('#photos').innerHTML = files.slice(0, 5).map(() => '<img width="120" height="120" src="data:image/gif;base64,R0lGODlhAQABAAAAACw=">').join('')
+              + (files.length > 5 ? '<span>+' + (files.length - 4) + '</span>' : ''); }, 300); };
+        document.querySelector('dialog').append(input);
+      }
+      async function submit() {
+        await fetch(location.pathname, { method:'POST', body: document.querySelector('[role=textbox]').innerText,
+          headers: files.length ? { 'x-images': files.map(file => file.name + ':' + file.size).join(',') } : {} });
         document.querySelector('dialog').close();
         document.querySelector('#receipt').innerHTML = ${JSON.stringify(group === 'pending' ? 'Bài viết của bạn đang chờ quản trị viên phê duyệt'
           : group === 'silent_success' ? ''
@@ -142,7 +157,7 @@ describe.skipIf(!executablePath)('public Facebook group publishing', () => {
     approved.length = 0;
     searches.length = 0;
     harness = await createHarness({ codes: [1] });
-    api = new GroupPostsController(harness.db, harness.clock);
+    api = new GroupPostsController(harness.db, harness.clock, harness.browser.store);
     targetId = harness.ids.targets.B1;
     await harness.db.targetAccount.update({ where: { id: targetId }, data: { connector: 'fb-web', externalId: '12345' } });
     nodeId = (await harness.db.workerNode.findFirstOrThrow()).id;
@@ -175,6 +190,39 @@ describe.skipIf(!executablePath)('public Facebook group publishing', () => {
     expect(results[groupUrl('pending')].status).toBe('PENDING_APPROVAL');
     expect(results[groupUrl('private')].status).toBe('FAILED');
     expect(results[groupUrl('redirect')].status).toBe('FAILED');
+  });
+
+  it('uploads photos to the shared store and attaches them in order, checking each file first', async () => {
+    const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from('ảnh thứ nhất')]);
+    const jpg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.from('ảnh thứ hai, dài hơn')]);
+    await expect(new GroupPostsController(harness.db, harness.clock).uploadImages([{ originalname: 'a.png', buffer: png }]))
+      .rejects.toThrow(/chưa cấu hình kho ảnh Cloudflare/);
+    await expect(api.uploadImages([{ originalname: 'ghi-chu.txt', buffer: Buffer.from('không phải ảnh, chỉ là chữ') }])).rejects.toThrow(/ghi-chu.txt/);
+    await expect(api.uploadImages([])).rejects.toThrow(/ít nhất một ảnh/);
+    const images = await api.uploadImages([{ originalname: 'a.png', buffer: png }, { originalname: 'b.jpg', buffer: jpg }]);
+    expect(images.map(image => [image.key.split('.').pop(), image.mime, image.size])).toEqual([['png', 'image/png', png.length], ['jpg', 'image/jpeg', jpg.length]]);
+    expect(await harness.browser.store.get(images[1].key)).toEqual(jpg);
+    expect(await api.uploadImages([{ originalname: 'lai.png', buffer: png }])).toEqual([images[0]]);
+    await expect(api.start({ targetId, requestId: 'f'.repeat(32), text: 'Ảnh lạ', groupUrls: [groupUrl('public')],
+      images: [{ ...images[0], key: images[0].key.replace('.png', '.jpg') }] }, actor)).rejects.toThrow();
+    const missing = { key: `group-posts/${'0'.repeat(64)}.png`, mime: 'image/png', size: 10, checksum: '0'.repeat(64) };
+    await expect(api.start({ targetId, requestId: 'f'.repeat(32), text: 'Ảnh chưa tải', groupUrls: [groupUrl('public')], images: [missing] }, actor))
+      .rejects.toThrow(/chưa tải lên xong/);
+
+    const text = 'Bài có hai ảnh';
+    await api.start({ targetId, requestId: 'c'.repeat(32), text, groupUrls: [groupUrl('public'), groupUrl('pending')], images }, actor);
+    await expect(api.start({ targetId, requestId: 'c'.repeat(32), text, groupUrls: [groupUrl('public'), groupUrl('pending')],
+      images: [images[1], images[0]] }, actor)).rejects.toThrow(/đã được dùng/);
+    const runs = (await api.list()).runs;
+    expect(runs.map(run => run.images)).toEqual([2, 2]);
+    // The photo for the second group is altered in the store: that post fails before anything is sent.
+    await handleGroupPost(harness.browser, runs.find(run => run.groupUrl === groupUrl('public'))!.id, nodeId, 0);
+    await harness.browser.store.put(images[0].key, Buffer.concat([png, Buffer.from('!')]), 'image/png');
+    await handleGroupPost(harness.browser, runs.find(run => run.groupUrl === groupUrl('pending'))!.id, nodeId, 0);
+    expect(sent).toEqual([{ group: 'public', text, images: [`anh-1.png:${png.length}`, `anh-2.jpg:${jpg.length}`] }]);
+    const after = Object.fromEntries((await api.list()).runs.map(run => [run.groupUrl, run]));
+    expect(after[groupUrl('public')]).toMatchObject({ status: 'POSTED', images: 2 });
+    expect(after[groupUrl('pending')]).toMatchObject({ status: 'FAILED', message: 'Ảnh 1 trong kho đã thay đổi.' });
   });
 
   it('reports a Facebook identity prompt before submitting anything', async () => {

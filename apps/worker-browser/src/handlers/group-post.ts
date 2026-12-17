@@ -1,8 +1,9 @@
 import type { PublishSession } from '@seedingsys/connectors-core';
 import { GROUP_POST_ATTEMPT_MS, GROUP_POST_KIND, GROUP_POST_RETRIES, GROUP_POST_WAIT_MS, GroupPostData, Q,
-  GROUP_POST_VERIFY_ATTEMPT_MS, groupPostActive, groupPostStart, groupPostNeedsVerification, groupPostVerificationActive } from '@seedingsys/contracts';
+  GROUP_POST_IMAGE_TYPES, GROUP_POST_VERIFY_ATTEMPT_MS, groupPostActive, groupPostStart, groupPostNeedsVerification, groupPostVerificationActive,
+  type GroupPostImage } from '@seedingsys/contracts';
 import { accountResource, acquireLease, activeKillSwitch, assertLeaseHeld, audit, enqueue, json, releaseLease, tx } from '@seedingsys/db';
-import { facebookGroupPostLink, facebookGroupUrl, facebookPostId, RetryLaterError } from '@seedingsys/domain';
+import { facebookGroupPostLink, facebookGroupUrl, facebookPostId, RetryLaterError, sha256 } from '@seedingsys/domain';
 import type { BrowserCtx } from '../ctx';
 import { withTimeout } from '../runtime/timeout';
 
@@ -45,7 +46,7 @@ export async function handleGroupPost(ctx: BrowserCtx, runId: string, nodeId: st
 
   let session: PublishSession | undefined;
   const abort = new AbortController();
-  const controls = { targetId: target.id, connector: target.connector, contentType: 'TEXT' as const };
+  const controls: { targetId: string; connector: string; contentType: string } = { targetId: target.id, connector: target.connector, contentType: 'TEXT' };
   const move = (from: string, status: string, message?: string) => db.targetBrowserRun.updateMany({ where: { ...where, status: from },
     data: { status, message: message ?? null } });
   try {
@@ -66,7 +67,9 @@ export async function handleGroupPost(ctx: BrowserCtx, runId: string, nodeId: st
     if (!group || !target.enabled || target.connector !== 'fb-web' || !profile || data.targetExternalId !== target.externalId) {
       throw new Error('Group hoặc cấu hình hồ sơ Facebook đã thay đổi.');
     }
+    if (data.images.length) controls.contentType = data.images.length > 1 ? 'MULTI_PHOTO' : 'SINGLE_PHOTO';
     if (await activeKillSwitch(db, controls)) throw new Error('Đang bật công tắc dừng cho lượt đăng này.');
+    const images = await loadImages(ctx, data.images);
     const ref = { ...target, profileDir: profile.profileDir };
     const connector = ctx.registry.publisher(target.connector);
     if (!connector.capabilities(ref).TEXT) throw new Error('Phiên Facebook chưa bật chức năng đăng bài văn bản.');
@@ -77,7 +80,7 @@ export async function handleGroupPost(ctx: BrowserCtx, runId: string, nodeId: st
       if (!session.postToGroup || !(await session.checkIdentity(target.externalId)).ok) {
         throw new Error('Hồ sơ B cần đăng nhập đúng tài khoản Facebook.');
       }
-      return session.postToGroup({ group, text: data.text }, async () => {
+      return session.postToGroup({ group, text: data.text, images }, async () => {
         abort.signal.throwIfAborted();
         await tx(db, async t => {
           const now = clock.now();
@@ -116,6 +119,20 @@ export async function handleGroupPost(ctx: BrowserCtx, runId: string, nodeId: st
     if (session) await withTimeout(session.close(), 10_000, 'đóng phiên Facebook').catch(() => undefined);
     await releaseLease(db, lease, clock.now());
   }
+}
+
+/** The post's photos from Cloudflare R2, checked against the size and SHA-256 recorded at upload. */
+async function loadImages(ctx: BrowserCtx, images: GroupPostImage[]) {
+  if (!images.length) return [];
+  const store = ctx.sharedStore;
+  if (!store) throw new Error('Máy đăng bài chưa cấu hình kho ảnh Cloudflare R2 nên chưa đăng được bài có ảnh.');
+  return Promise.all(images.map(async (image, index) => {
+    const buffer = await store.get(image.key).catch(() => {
+      throw new Error(`Không tải được ảnh ${index + 1} từ kho Cloudflare.`);
+    });
+    if (buffer.length !== image.size || sha256(buffer) !== image.checksum) throw new Error(`Ảnh ${index + 1} trong kho đã thay đổi.`);
+    return { name: `anh-${index + 1}.${GROUP_POST_IMAGE_TYPES[image.mime]}`, mimeType: image.mime, buffer };
+  }));
 }
 
 export async function handleGroupPostVerification(ctx: BrowserCtx, runId: string, verificationId: string, nodeId: string, retryCount: number) {

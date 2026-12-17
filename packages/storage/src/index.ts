@@ -106,6 +106,15 @@ export class R2Store implements ObjectStore {
   }
 }
 
+/**
+ * Store that the API and every worker host can reach: Cloudflare R2 when its settings are present, whatever STORAGE_DRIVER says
+ * (group post photos are uploaded on the server and attached by a worker on another machine). Null when R2 is not set up.
+ */
+export function createSharedStore(cfg: { R2_ACCOUNT_ID?: string; R2_ACCESS_KEY_ID?: string; R2_SECRET_ACCESS_KEY?: string; R2_BUCKET?: string }): ObjectStore | null {
+  if (!(cfg.R2_ACCOUNT_ID && cfg.R2_ACCESS_KEY_ID && cfg.R2_SECRET_ACCESS_KEY && cfg.R2_BUCKET)) return null;
+  return new R2Store({ accountId: cfg.R2_ACCOUNT_ID, accessKeyId: cfg.R2_ACCESS_KEY_ID, secretAccessKey: cfg.R2_SECRET_ACCESS_KEY, bucket: cfg.R2_BUCKET });
+}
+
 export function createStore(cfg: {
   STORAGE_DRIVER: 'local' | 'r2';
   LOCAL_STORAGE_DIR: string;

@@ -15,15 +15,31 @@ export const GROUP_SEARCH_WAIT_MS = 4 * 60_000;
 export const GROUP_SEARCH_MAX_KEYWORD = 120;
 export const GROUP_SEARCH_LIMIT = 30;
 
+export const GROUP_POST_MAX_IMAGES = 10;
+export const GROUP_POST_MAX_IMAGE_BYTES = 15 * 1024 * 1024;
+export const GROUP_POST_IMAGE_TYPES = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif' } as const;
+export type GroupPostImageType = keyof typeof GROUP_POST_IMAGE_TYPES;
+
+/** A photo uploaded for group posts: content-addressed in the shared (Cloudflare R2) store, so the API and a Windows worker both reach it. */
+export const GroupPostImage = z.object({
+  key: z.string().regex(/^group-posts\/[a-f0-9]{64}\.(?:jpg|png|webp|gif)$/),
+  mime: z.enum(Object.keys(GROUP_POST_IMAGE_TYPES) as [GroupPostImageType, ...GroupPostImageType[]]),
+  size: z.number().int().positive().max(GROUP_POST_MAX_IMAGE_BYTES),
+  checksum: z.string().regex(/^[a-f0-9]{64}$/),
+}).refine(image => image.key === groupPostImageKey(image.checksum, image.mime), 'Ảnh không hợp lệ.');
+export type GroupPostImage = z.infer<typeof GroupPostImage>;
+export const groupPostImageKey = (checksum: string, mime: GroupPostImageType) => `group-posts/${checksum}.${GROUP_POST_IMAGE_TYPES[mime]}`;
+
 export const GroupPostInput = z.object({
   targetId: z.string().uuid(),
   requestId: z.string().regex(/^[a-f0-9]{32}$/),
   groupUrls: z.array(z.string().trim().min(1).max(2000)).min(1).max(GROUP_POST_MAX_GROUPS),
   text: z.string().max(GROUP_POST_MAX_TEXT).refine(text => text.trim().length > 0, 'Nhập nội dung bài đăng.'),
   schedule: GroupPostSchedule.default({ mode: 'now' }),
+  images: z.array(GroupPostImage).max(GROUP_POST_MAX_IMAGES, `Tối đa ${GROUP_POST_MAX_IMAGES} ảnh cho một bài.`).default([]),
 });
 
-export const GroupPostData = GroupPostInput.pick({ requestId: true, text: true }).extend({
+export const GroupPostData = GroupPostInput.pick({ requestId: true, text: true, images: true }).extend({
   targetExternalId: z.string(),
   permalink: z.string().optional(),
   submittedAt: z.string().datetime().optional(),
@@ -65,6 +81,8 @@ export interface GroupPostRun {
   message: string | null;
   permalink?: string;
   checking?: boolean;
+  /** Number of photos attached to the post. */
+  images?: number;
   createdAt: string;
   /** When the post is due (scheduled posts); null = as soon as a worker is free. */
   scheduledAt: string | null;

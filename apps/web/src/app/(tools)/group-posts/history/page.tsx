@@ -70,7 +70,7 @@ export default async function GroupPostHistoryPage({ searchParams }: { searchPar
           <td title={run.target.name}>{run.target.code}</td>
           <td style={{ whiteSpace: 'nowrap' }}>{fmtTime(run.scheduledAt ?? run.createdAt)}
             {run.scheduledAt && <div className="muted">hẹn giờ · tạo {fmtTime(run.createdAt)}</div>}</td>
-          <td><div className="workflow-message">{run.excerpt}</div></td>
+          <td><div className="workflow-message">{run.excerpt}</div>{run.images ? <div className="muted">Kèm {run.images} ảnh</div> : null}</td>
           <td>
             <span className={`badge ${TONE[run.outcome]}`}>{GROUP_POST_OUTCOME_LABELS[run.outcome]}</span>
             {run.permalink && <div><a href={run.permalink} target="_blank" rel="noreferrer">Xem bài trên Facebook</a></div>}

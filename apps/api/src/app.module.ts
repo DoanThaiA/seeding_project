@@ -21,10 +21,13 @@ import { GroupPostsController } from './group-posts.controller';
 import { HotPostsController } from './hot-posts.controller';
 import { AuthController } from './auth.controller';
 import { ToolUsersController } from './tool-users.controller';
-import { createStore } from '@seedingsys/storage';
-import { CLOCK, CONFIG, DB, STORE } from './tokens';
+import { createSharedStore, createStore } from '@seedingsys/storage';
+import { CLOCK, CONFIG, DB, SHARED_STORE, STORE } from './tokens';
 
 const cfg = loadConfig();
+const store = createStore(cfg);
+// Local development runs the API and workers on one machine, so the ordinary store is shared too.
+const shared = createSharedStore(cfg) ?? (cfg.APP_ENV === 'local' ? store : null);
 
 @Module({
   controllers: [OpsController, ConfigController, ImportController, LibraryController, ProfileArtworkController,
@@ -34,7 +37,8 @@ const cfg = loadConfig();
     { provide: CONFIG, useValue: cfg },
     { provide: DB, useValue: createDb(cfg.DATABASE_URL) },
     { provide: CLOCK, useValue: systemClock },
-    { provide: STORE, useValue: createStore(cfg) },
+    { provide: STORE, useValue: store },
+    { provide: SHARED_STORE, useValue: shared },
     { provide: APP_GUARD, useClass: AuthGuard },
   ],
 })

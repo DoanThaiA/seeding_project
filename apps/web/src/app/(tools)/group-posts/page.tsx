@@ -44,6 +44,7 @@ export default async function GroupPostsPage() {
               <div className="muted">{run.target.code} · tạo {fmtTime(run.createdAt)}
                 {run.scheduledAt && <> · <strong>hẹn {fmtTime(run.scheduledAt)}</strong></>}</div>
               <div className="workflow-message">{run.excerpt}</div>
+              {run.images ? <div className="muted">Kèm {run.images} ảnh</div> : null}
             </td>
             <td>
               <Badge s={run.status === 'PENDING_APPROVAL' ? 'UNKNOWN' : run.status} text={waiting(run) ? 'Đã hẹn giờ' : statusLabels[run.status] ?? run.status} />

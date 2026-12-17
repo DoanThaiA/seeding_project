@@ -11,7 +11,7 @@ import { createDb } from '@seedingsys/db';
 import { RetryLaterError, systemClock } from '@seedingsys/domain';
 import { createLogger, initObservability } from '@seedingsys/observability';
 import { createBoss, QUEUE_SETTINGS, work } from '@seedingsys/queue';
-import { createStore } from '@seedingsys/storage';
+import { createSharedStore, createStore } from '@seedingsys/storage';
 import { DEFAULT_BROWSER_SETTINGS, handleAgentRecover, handlePublish, handleReconcile, handleSourcePoll, Semaphore, type BrowserCtx } from './index';
 import { handleCommentScan } from './handlers/comment-scan';
 import { handleCommentPublish } from './handlers/comment-publish';
@@ -64,6 +64,7 @@ async function main() {
     actor: nodeName,
     registry,
     store,
+    sharedStore: createSharedStore(cfg) ?? (cfg.APP_ENV === 'local' ? store : null),
     tmpDir: join(tmpdir(), 'seedingsys'),
     ...DEFAULT_BROWSER_SETTINGS,
   };

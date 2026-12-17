@@ -299,10 +299,10 @@ export class FbWebSession implements PublishSession {
     return findHotPosts(this.page, this.opts.baseUrl, query, now, () => this.requireFacebookSession());
   }
 
-  async postToGroup({ group, text }: { group: URL; text: string }, beforeSubmit: () => Promise<void>) {
+  async postToGroup({ group, text, images }: Parameters<NonNullable<PublishSession['postToGroup']>>[0], beforeSubmit: () => Promise<void>) {
     const identity = this.checkedIdentity;
     if (!identity) throw new ConnectorError('WRONG_IDENTITY', 'Cần xác minh hồ sơ Facebook trước khi đăng vào group.');
-    return postToGroup(this.page, this.opts.baseUrl, group, text, identity, () => this.requireFacebookSession(), beforeSubmit);
+    return postToGroup(this.page, this.opts.baseUrl, group, text, identity, () => this.requireFacebookSession(), beforeSubmit, images ?? []);
   }
 
   async findPublishedGroupPost({ group, text, from, to, exclude }: Parameters<NonNullable<PublishSession['findPublishedGroupPost']>>[0]) {

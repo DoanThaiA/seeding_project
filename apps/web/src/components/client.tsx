@@ -65,10 +65,11 @@ function navActive(href: string, path: string, search: URLSearchParams): boolean
   return true;
 }
 
-export function NavLink({ href, children, count, warn }: { href: string; children: ReactNode; count?: number; warn?: boolean }) {
+export function NavLink({ href, children, count, warn, current }: { href: string; children: ReactNode; count?: number; warn?: boolean;
+  /** Set by NavGroup, which marks only its most specific matching entry. */ current?: boolean }) {
   const path = usePathname();
   const search = useSearchParams();
-  const active = navActive(href, path, search);
+  const active = current ?? navActive(href, path, search);
   return (
     <Link href={href} aria-current={active ? 'page' : undefined}>
       <span>{children}</span>
@@ -81,7 +82,10 @@ export function NavLink({ href, children, count, warn }: { href: string; childre
 export function NavGroup({ label, items }: { label: string; items: NavItem[] }) {
   const path = usePathname();
   const search = useSearchParams();
-  const holdsCurrent = items.some(item => navActive(item.href, path, search));
+  // /group-posts also matches /group-posts/history: only the longest matching entry is the current page.
+  const current = items.filter(item => navActive(item.href, path, search))
+    .sort((a, b) => b.href.split('?')[0].length - a.href.split('?')[0].length)[0];
+  const holdsCurrent = !!current;
   const [open, setOpen] = useState(holdsCurrent);
   const [known, setKnown] = useState(holdsCurrent);
   if (known !== holdsCurrent) {
@@ -102,7 +106,7 @@ export function NavGroup({ label, items }: { label: string; items: NavItem[] }) 
         {!open && pending ? <span className="count warn">{pending}</span> : null}
       </summary>
       {items.map(item => (
-        <NavLink key={item.href} href={item.href} count={item.count} warn={item.warn}>
+        <NavLink key={item.href} href={item.href} count={item.count} warn={item.warn} current={item === current}>
           {item.label}
         </NavLink>
       ))}

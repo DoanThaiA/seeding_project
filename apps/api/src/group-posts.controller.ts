@@ -1,15 +1,20 @@
 import { randomUUID } from 'node:crypto';
-import { BadRequestException, Body, ConflictException, Controller, Get, Inject, NotFoundException, Param, ParseUUIDPipe, Post, Query } from '@nestjs/common';
+import { BadRequestException, Body, ConflictException, Controller, Get, Inject, NotFoundException, Optional, Param, ParseUUIDPipe, Post, Query,
+  ServiceUnavailableException, UploadedFiles, UseInterceptors } from '@nestjs/common';
+import { FilesInterceptor } from '@nestjs/platform-express';
+import { sniffMime } from '@seedingsys/connectors-manual';
 import { GROUP_POST_ATTEMPT_MS, GROUP_POST_KIND, GROUP_POST_WAIT_MS, GroupPostConfirmation, GroupPostData, GroupPostInput, Q,
   GROUP_SEARCH_KIND, GROUP_SEARCH_WAIT_MS, GroupSearchData, GroupSearchInput, groupPostActive, groupPostNeedsVerification,
   groupPostStart, groupPostVerificationActive, GroupPostScheduleError, planGroupPostTimes, type GroupPostRun,
   dateToVnLocal, GROUP_POST_OUTCOMES, GROUP_POST_REPORT_MAX_DAYS, groupPostOutcome, GroupPostReportQuery, vnLocalToDate,
   GROUP_POST_HISTORY_PAGE_SIZE, GroupPostHistoryQuery, type GroupPostCounts, type GroupPostHistory, type GroupPostOutcome, type GroupPostReport,
+  GROUP_POST_IMAGE_TYPES, GROUP_POST_MAX_IMAGE_BYTES, GROUP_POST_MAX_IMAGES, groupPostImageKey, type GroupPostImage, type GroupPostImageType,
   type GroupSearchRun } from '@seedingsys/contracts';
 import { activeKillSwitch, audit, enqueue, json, refundToolQuota, tx, type Db, type Q as Queryable } from '@seedingsys/db';
-import { facebookGroupPostLink, facebookGroupUrl, type Clock } from '@seedingsys/domain';
+import { facebookGroupPostLink, facebookGroupUrl, sha256, type Clock } from '@seedingsys/domain';
+import type { ObjectStore } from '@seedingsys/storage';
 import { AllowCustomerTools, chargeQuota, ownerScope, Roles, type Principal } from './auth';
-import { CLOCK, DB } from './tokens';
+import { CLOCK, DB, SHARED_STORE } from './tokens';
 import { Actor, parse } from './util';
 
 const expiredRun = (run: { status: string; createdAt: Date; scheduledAt: Date | null }, now: Date) => groupPostActive(run.status) &&
@@ -22,14 +27,14 @@ type RunRow = { id: string; status: string; message: string | null; profileUrl: 
 function toRun(row: RunRow, now: Date): GroupPostRun {
   let { status, message } = row;
   const parsed = GroupPostData.safeParse(row.results);
-  const data = parsed.success ? parsed.data : { text: '', permalink: undefined, verification: undefined };
+  const data = parsed.success ? parsed.data : { text: '', permalink: undefined, verification: undefined, images: [] };
   if (expiredRun(row, now)) {
     message = status === 'COMMITTING' ? 'Mở group trên Facebook để kiểm tra kết quả trước khi gửi lại.' : 'Lượt đăng đã hết thời gian chờ.';
     status = status === 'COMMITTING' ? 'UNKNOWN' : 'FAILED';
   }
   const excerpt = data.text.length > 160 ? `${data.text.slice(0, 160)}…` : data.text;
   const checking = groupPostNeedsVerification(status) && groupPostVerificationActive(data.verification, now);
-  return { id: row.id, groupUrl: row.profileUrl ?? '', status, message, permalink: data.permalink, excerpt, checking,
+  return { id: row.id, groupUrl: row.profileUrl ?? '', status, message, permalink: data.permalink, excerpt, checking, images: data.images.length,
     createdAt: row.createdAt.toISOString(), scheduledAt: row.scheduledAt?.toISOString() ?? null, target: row.target };
 }
 
@@ -51,7 +56,40 @@ async function findRun(t: Queryable, id: string, kind: string, actor?: Principal
 @AllowCustomerTools('group-posts')
 @Roles('operator')
 export class GroupPostsController {
-  constructor(@Inject(DB) private readonly db: Db, @Inject(CLOCK) private readonly clock: Clock) {}
+  constructor(@Inject(DB) private readonly db: Db, @Inject(CLOCK) private readonly clock: Clock,
+    /** Cloudflare R2: photos are uploaded here and read by the Windows worker. */
+    @Optional() @Inject(SHARED_STORE) private readonly images: ObjectStore | null = null) {}
+
+  /** Store photos for a post. The same photo uploaded twice is kept once (named by its SHA-256). */
+  @Post('images')
+  @UseInterceptors(FilesInterceptor('images', GROUP_POST_MAX_IMAGES,
+    { limits: { fileSize: GROUP_POST_MAX_IMAGE_BYTES, files: GROUP_POST_MAX_IMAGES, fields: 0 } }))
+  async uploadImages(@UploadedFiles() files: Array<{ originalname: string; buffer: Buffer }> | undefined): Promise<GroupPostImage[]> {
+    const store = this.imageStore();
+    if (!files?.length) throw new BadRequestException('Chọn ít nhất một ảnh.');
+    const images = files.map(file => {
+      const mime = sniffMime(file.buffer);
+      if (!mime || !(mime in GROUP_POST_IMAGE_TYPES)) {
+        throw new BadRequestException(`Tệp “${file.originalname}” không phải ảnh JPG, PNG, WebP hoặc GIF.`);
+      }
+      const checksum = sha256(file.buffer);
+      return { file, image: { key: groupPostImageKey(checksum, mime as GroupPostImageType), mime: mime as GroupPostImageType,
+        size: file.buffer.length, checksum } };
+    });
+    for (const { file, image } of images) {
+      try {
+        if (!await store.exists(image.key)) await store.put(image.key, file.buffer, image.mime);
+      } catch {
+        throw new ServiceUnavailableException('Không tải được ảnh lên kho Cloudflare. Thử lại sau ít phút.');
+      }
+    }
+    return images.map(({ image }) => image);
+  }
+
+  private imageStore() {
+    if (!this.images) throw new ServiceUnavailableException('Máy chủ chưa cấu hình kho ảnh Cloudflare R2 nên chưa đăng được ảnh. Liên hệ quản trị viên.');
+    return this.images;
+  }
 
   @Get()
   async list(@Actor() actor?: Principal) {
@@ -255,6 +293,13 @@ export class GroupPostsController {
       return url.href;
     });
     const groupUrls = [...new Set(links)];
+    if (input.images.length) {
+      const store = this.imageStore();
+      const found = await Promise.all(input.images.map(image => store.exists(image.key).catch(() => false)));
+      if (found.includes(false)) throw new BadRequestException('Có ảnh chưa tải lên xong. Chọn lại ảnh rồi gửi lại.');
+    }
+    const imageKeys = input.images.map(image => image.key).join(',');
+    const contentType = input.images.length > 1 ? 'MULTI_PHOTO' : input.images.length ? 'SINGLE_PHOTO' : 'TEXT';
     return tx(this.db, async t => {
       await t.$queryRaw`SELECT id FROM target_accounts WHERE id = ${input.targetId}::uuid FOR UPDATE`;
       const where = { targetId: input.targetId, kind: GROUP_POST_KIND };
@@ -263,7 +308,7 @@ export class GroupPostsController {
         select: { id: true, profileUrl: true, results: true, scheduledAt: true }, orderBy: [{ scheduledAt: 'asc' }, { id: 'asc' }] });
       if (previous.length) {
         if (previous.length !== groupUrls.length || previous.some(row => !groupUrls.includes(row.profileUrl!) ||
-          GroupPostData.parse(row.results).text !== input.text)) {
+          GroupPostData.parse(row.results).text !== input.text || GroupPostData.parse(row.results).images.map(image => image.key).join(',') !== imageKeys)) {
           throw new ConflictException('Mã yêu cầu đã được dùng cho nội dung hoặc danh sách group khác.');
         }
         return { count: previous.length, scheduledAt: previous.map(row => row.scheduledAt?.toISOString() ?? null) };
@@ -273,7 +318,7 @@ export class GroupPostsController {
       if (!target?.enabled || !target.profile || target.connector !== 'fb-web') {
         throw new BadRequestException('Chọn một hồ sơ B đang bật và đã cấu hình phiên Facebook.');
       }
-      if (await activeKillSwitch(t, { targetId: target.id, connector: target.connector, contentType: 'TEXT' })) {
+      if (await activeKillSwitch(t, { targetId: target.id, connector: target.connector, contentType })) {
         throw new ConflictException('Đang bật công tắc dừng cho lượt đăng này.');
       }
       const now = this.clock.now();
@@ -284,7 +329,8 @@ export class GroupPostsController {
         if (error instanceof GroupPostScheduleError) throw new BadRequestException(error.message);
         throw error;
       }
-      const results = json({ requestId: input.requestId, text: input.text, targetExternalId: target.externalId });
+      const results = json({ requestId: input.requestId, text: input.text, targetExternalId: target.externalId,
+        ...(input.images.length && { images: input.images }) });
       const userId = actor?.userId ?? null;
       const runs = await t.targetBrowserRun.createManyAndReturn({ data: groupUrls.map((profileUrl, index) => ({
         ...where, profileUrl, results, createdAt: now, scheduledAt: times?.[index] ?? null, userId,

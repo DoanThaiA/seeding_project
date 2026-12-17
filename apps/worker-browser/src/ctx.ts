@@ -21,6 +21,8 @@ export interface BrowserCtx {
   actor: string;
   registry: ConnectorRegistry;
   store: ObjectStore;
+  /** Cloudflare R2, shared with the API (group post photos). Null when this host has no R2 settings. */
+  sharedStore?: ObjectStore | null;
   timeouts: BrowserTimeouts;
   /** Account lease TTL per workflow; heartbeats extend it while work progresses. */
   leaseTtlMs: { STANDARD: number; ALBUM: number; VIDEO: number; RECONCILE: number; POLL: number };

@@ -1,4 +1,4 @@
-import type { Page } from 'playwright-core';
+import type { Locator, Page } from 'playwright-core';
 import { ConnectorError } from '@seedingsys/connectors-core';
 import type { GroupPostReceipt } from '@seedingsys/contracts';
 import { facebookGroupUrl } from '@seedingsys/domain';
@@ -14,10 +14,57 @@ const submitLabel = /^(?:Đăng(?: bài(?: viết)?)?|Post|Gửi để phê duy�
 const acknowledgeLabel = /^(?:OK|Đồng ý|Đã hiểu|Got it)$/i;
 const mobileIdentityNotice = /(?:thiết bị di động.{0,50}xác (?:nhận|minh) danh tính|xác (?:nhận|minh) danh tính.{0,50}(?:thiết bị di động|điện thoại)|(?:mobile device|phone).{0,50}confirm your identity|confirm your identity.{0,50}(?:mobile device|phone))/i;
 const editorSelector = '[contenteditable="true"],[contenteditable="plaintext-only"],textarea:not([readonly]),input[type="text"]:not([readonly])';
+const addPhotoLabel = /^(?:Ảnh\/video|Ảnh|Photo\/video|Photo)$/i;
 const normalizeText = (text: string) => text.normalize('NFC').replace(/\r\n?/g, '\n').replace(/\u00a0/g, ' ').trim();
 
+type ImageFile = { name: string; mimeType: string; buffer: Buffer };
+
+/** Photos shown in the composer: large thumbnails, plus the "+N" Facebook puts over the 5th tile when there are more than 5. */
+// No named functions inside: tsx would add __name() helpers that do not exist in the page.
+const composerPhotos = (dialog: Locator) => dialog.evaluate(root => {
+  let tiles = 0;
+  for (const image of Array.from(root.querySelectorAll('img'))) {
+    const box = image.getBoundingClientRect();
+    if (box.width >= 60 && box.height >= 60) tiles++;
+  }
+  let more = 0;
+  for (const element of Array.from(root.querySelectorAll('div,span'))) {
+    const match = element.children.length === 0 && /^\+(\d{1,3})$/.exec((element.textContent ?? '').trim());
+    if (match) more = Number(match[1]);
+  }
+  return more ? tiles - 1 + more : tiles;
+});
+
+/** Attach the photos in one go (that keeps their order) and wait until Facebook shows every one of them. */
+async function attachImages(page: Page, dialog: Locator, images: ImageFile[], timeoutMs: number) {
+  const before = await composerPhotos(dialog);
+  const input = dialog.locator('input[type="file"]').filter({ hasNot: page.locator('[accept^="video"]') });
+  if (!await input.count()) {
+    const add = dialog.getByRole('button', { name: addPhotoLabel }).or(dialog.getByLabel(addPhotoLabel)).filter({ visible: true }).first();
+    await add.click({ timeout: 10_000 }).catch(() => {
+      throw new ConnectorError('UI_UNEXPECTED', 'Facebook chưa hiện nút thêm ảnh trong ô soạn bài của group.');
+    });
+    await input.first().waitFor({ state: 'attached', timeout: 10_000 }).catch(() => {
+      throw new ConnectorError('UI_UNEXPECTED', 'Facebook chưa mở chỗ chọn ảnh trong ô soạn bài.');
+    });
+  }
+  const field = input.first();
+  if (images.length > 1 && !await field.evaluate(el => (el as HTMLInputElement).multiple)) {
+    throw new ConnectorError('UI_UNEXPECTED', 'Ô chọn ảnh của group chỉ nhận một ảnh mỗi lần.');
+  }
+  await field.setInputFiles(images);
+  const deadline = Date.now() + timeoutMs;
+  let shown = before;
+  while (Date.now() < deadline) {
+    shown = await composerPhotos(dialog);
+    if (shown - before >= images.length) return;
+    await page.waitForTimeout(400);
+  }
+  throw new ConnectorError('UI_UNEXPECTED', `Facebook mới nhận ${Math.max(0, shown - before)}/${images.length} ảnh. Chưa gửi bài.`);
+}
+
 export async function postToGroup(page: Page, baseUrl: string, group: URL, text: string, identity: string,
-  checkSession: () => Promise<void>, beforeSubmit: () => Promise<void>): Promise<GroupPostReceipt> {
+  checkSession: () => Promise<void>, beforeSubmit: () => Promise<void>, images: ImageFile[] = []): Promise<GroupPostReceipt> {
   if (facebookGroupUrl(group.href)?.href !== group.href) throw new ConnectorError('PERMANENT', 'Liên kết group Facebook không hợp lệ.');
   const origin = new URL(baseUrl).origin;
   const inGroup = () => {
@@ -74,7 +121,11 @@ export async function postToGroup(page: Page, baseUrl: string, group: URL, text:
   if (normalizeText(await readDraft())) throw new ConnectorError('PREVIEW_MISMATCH', 'Ô soạn bài đang chứa một bản nháp khác.');
   if (await textbox.evaluate(el => el.matches('textarea,input'))) await textbox.fill(text);
   else await typeComposerText(page, textbox, text.replace(/\r\n?/g, '\n'));
+  if (images.length) await attachImages(page, dialog, images, 30_000 + images.length * 10_000);
   const post = dialog.getByRole('button', { name: submitLabel, exact: true }).filter({ visible: true });
+  // The post button stays disabled while photos upload.
+  const ready = Date.now() + (images.length ? 60_000 : 0);
+  while (images.length && Date.now() < ready && !await post.isEnabled().catch(() => false)) await page.waitForTimeout(500);
   await post.click({ trial: true }).catch(() => {
     throw new ConnectorError('UI_UNEXPECTED', 'Facebook chưa bật nút đăng. Hãy kiểm tra quyền đăng và các yêu cầu của group.');
   });
