@@ -30,6 +30,7 @@ export async function AppShell({ children, session: s }: { children: ReactNode; 
           <NavGroup label="Quản trị bài đăng" items={[
             { href: '/schedule', label: 'Lịch và bài chờ' },
             ...(can.operate(s.role) ? [{ href: '/group-posts', label: 'Đăng bài vào group' }] : []),
+            ...(can.operate(s.role) ? [{ href: '/group-posts/history', label: 'Lịch sử đăng group' }] : []),
             ...(can.operate(s.role) ? [{ href: '/group-posts/report', label: 'Báo cáo đăng group' }] : []),
             { href: '/review', label: 'Duyệt bài', count: t.REVIEW_CONTENT, warn: true },
             { href: '/tasks', label: 'Cần xử lý', count: (t.TAKEOVER_ACCOUNT ?? 0) + (t.CONFIRM_RESULT ?? 0) },

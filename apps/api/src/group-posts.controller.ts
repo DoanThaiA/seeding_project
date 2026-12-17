@@ -4,7 +4,7 @@ import { GROUP_POST_ATTEMPT_MS, GROUP_POST_KIND, GROUP_POST_WAIT_MS, GroupPostCo
   GROUP_SEARCH_KIND, GROUP_SEARCH_WAIT_MS, GroupSearchData, GroupSearchInput, groupPostActive, groupPostNeedsVerification,
   groupPostStart, groupPostVerificationActive, GroupPostScheduleError, planGroupPostTimes, type GroupPostRun,
   dateToVnLocal, GROUP_POST_OUTCOMES, GROUP_POST_REPORT_MAX_DAYS, groupPostOutcome, GroupPostReportQuery, vnLocalToDate,
-  type GroupPostCounts, type GroupPostOutcome, type GroupPostReport,
+  GROUP_POST_HISTORY_PAGE_SIZE, GroupPostHistoryQuery, type GroupPostCounts, type GroupPostHistory, type GroupPostOutcome, type GroupPostReport,
   type GroupSearchRun } from '@seedingsys/contracts';
 import { activeKillSwitch, audit, enqueue, json, refundToolQuota, tx, type Db, type Q as Queryable } from '@seedingsys/db';
 import { facebookGroupPostLink, facebookGroupUrl, type Clock } from '@seedingsys/domain';
@@ -14,6 +14,26 @@ import { Actor, parse } from './util';
 
 const expiredRun = (run: { status: string; createdAt: Date; scheduledAt: Date | null }, now: Date) => groupPostActive(run.status) &&
   +now >= +groupPostStart(run) + GROUP_POST_WAIT_MS + (run.status === 'QUEUED' ? 0 : GROUP_POST_ATTEMPT_MS);
+
+type RunRow = { id: string; status: string; message: string | null; profileUrl: string | null; results: unknown;
+  createdAt: Date; scheduledAt: Date | null; target: { code: string; name: string } };
+
+/** A run as the pages show it: an expired run reads as failed (or to be checked), and one damaged row cannot break a list. */
+function toRun(row: RunRow, now: Date): GroupPostRun {
+  let { status, message } = row;
+  const parsed = GroupPostData.safeParse(row.results);
+  const data = parsed.success ? parsed.data : { text: '', permalink: undefined, verification: undefined };
+  if (expiredRun(row, now)) {
+    message = status === 'COMMITTING' ? 'Mở group trên Facebook để kiểm tra kết quả trước khi gửi lại.' : 'Lượt đăng đã hết thời gian chờ.';
+    status = status === 'COMMITTING' ? 'UNKNOWN' : 'FAILED';
+  }
+  const excerpt = data.text.length > 160 ? `${data.text.slice(0, 160)}…` : data.text;
+  const checking = groupPostNeedsVerification(status) && groupPostVerificationActive(data.verification, now);
+  return { id: row.id, groupUrl: row.profileUrl ?? '', status, message, permalink: data.permalink, excerpt, checking,
+    createdAt: row.createdAt.toISOString(), scheduledAt: row.scheduledAt?.toISOString() ?? null, target: row.target };
+}
+
+const emptyCounts = (): GroupPostCounts => ({ total: 0, ...Object.fromEntries(GROUP_POST_OUTCOMES.map(o => [o, 0])) } as GroupPostCounts);
 
 /** B accounts a request may use: a user's own, or every account for staff. */
 const usableTargets = (actor?: Principal) => {
@@ -44,23 +64,45 @@ export class GroupPostsController {
         orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 100 }),
     ]);
     const now = this.clock.now();
-    const runs: GroupPostRun[] = rows.map(row => {
-      let { status, message } = row;
-      const { permalink, text, verification } = GroupPostData.parse(row.results);
-      if (expiredRun(row, now)) {
-        message = status === 'COMMITTING' ? 'Mở group trên Facebook để kiểm tra kết quả trước khi gửi lại.' : 'Lượt đăng đã hết thời gian chờ.';
-        status = status === 'COMMITTING' ? 'UNKNOWN' : 'FAILED';
-      }
-      const excerpt = text.length > 160 ? `${text.slice(0, 160)}…` : text;
-      const checking = groupPostNeedsVerification(status) && groupPostVerificationActive(verification, now);
-      return { id: row.id, groupUrl: row.profileUrl!, status, message, permalink, excerpt, checking,
-        createdAt: row.createdAt.toISOString(), scheduledAt: row.scheduledAt?.toISOString() ?? null, target: row.target };
-    });
+    const runs: GroupPostRun[] = rows.map(row => toRun(row, now));
     // Upcoming scheduled posts first (soonest at the top), then the history.
     const waiting = (run: GroupPostRun) => run.status === 'QUEUED' && !!run.scheduledAt && Date.parse(run.scheduledAt) > +now;
     runs.sort((a, b) => Number(waiting(b)) - Number(waiting(a))
       || (waiting(a) ? Date.parse(a.scheduledAt!) - Date.parse(b.scheduledAt!) : 0));
     return { targets, runs };
+  }
+
+  /** All group posts by outcome (the tabs of the history page), newest first, a page at a time. */
+  @Get('history')
+  async history(@Query() query: Record<string, string>, @Actor() actor?: Principal): Promise<GroupPostHistory> {
+    const input = parse(GroupPostHistoryQuery, Object.fromEntries(Object.entries(query).filter(([, value]) => value !== '')));
+    const owner = ownerScope(actor);
+    const where = { kind: GROUP_POST_KIND, ...(owner && { userId: owner }), ...(input.targetId && { targetId: input.targetId }) };
+    const [rows, targets] = await Promise.all([
+      this.db.targetBrowserRun.findMany({ where, select: { id: true, status: true, createdAt: true, scheduledAt: true },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 50_000 }),
+      this.db.targetAccount.findMany({ where: { connector: 'fb-web', ...usableTargets(actor) },
+        orderBy: { code: 'asc' }, select: { id: true, code: true, name: true } }),
+    ]);
+    const now = this.clock.now();
+    const counts = emptyCounts();
+    const matching: Array<{ id: string; outcome: GroupPostOutcome }> = [];
+    for (const row of rows) {
+      const outcome = groupPostOutcome(row, now);
+      counts.total++;
+      counts[outcome]++;
+      if (!input.outcome || input.outcome === outcome) matching.push({ id: row.id, outcome });
+    }
+    const pages = Math.max(1, Math.ceil(matching.length / GROUP_POST_HISTORY_PAGE_SIZE));
+    const page = Math.min(input.page, pages);
+    const slice = matching.slice((page - 1) * GROUP_POST_HISTORY_PAGE_SIZE, page * GROUP_POST_HISTORY_PAGE_SIZE);
+    const full = new Map((await this.db.targetBrowserRun.findMany({ where: { id: { in: slice.map(row => row.id) } },
+      include: { target: { select: { code: true, name: true } } } })).map(row => [row.id, row]));
+    const runs = slice.flatMap(({ id, outcome }) => {
+      const row = full.get(id);
+      return row ? [{ ...toRun(row, now), outcome }] : [];
+    });
+    return { counts, runs, page, pages, targets };
   }
 
   /** Results of group posts in a date range (Vietnam days, by scheduled time or else request time). */
@@ -90,7 +132,7 @@ export class GroupPostsController {
         select: { id: true, displayName: true } }),
     ]);
     const now = this.clock.now();
-    const empty = (): GroupPostCounts => ({ total: 0, ...Object.fromEntries(GROUP_POST_OUTCOMES.map(o => [o, 0])) } as GroupPostCounts);
+    const empty = emptyCounts;
     const totals = empty();
     const groups = { day: new Map<string, GroupPostCounts>(), target: new Map<string, GroupPostCounts>(),
       group: new Map<string, GroupPostCounts>(), user: new Map<string, GroupPostCounts>() };

@@ -107,6 +107,21 @@ export const GroupPostReportQuery = z.object({
 });
 
 export type GroupPostCounts = Record<GroupPostOutcome, number> & { total: number };
+
+export const GROUP_POST_HISTORY_PAGE_SIZE = 50;
+export const GroupPostHistoryQuery = z.object({
+  outcome: z.enum(GROUP_POST_OUTCOMES).optional(),
+  targetId: z.string().uuid().optional(),
+  page: z.coerce.number().int().min(1).max(10_000).default(1),
+});
+/** Every group post the caller may see, newest first, with counts per outcome for the tabs. */
+export interface GroupPostHistory {
+  counts: GroupPostCounts;
+  runs: Array<GroupPostRun & { outcome: GroupPostOutcome }>;
+  page: number;
+  pages: number;
+  targets: Array<{ id: string; code: string; name: string }>;
+}
 export interface GroupPostReport {
   from: string;
   to: string;

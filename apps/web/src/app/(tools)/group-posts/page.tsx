@@ -23,11 +23,17 @@ export default async function GroupPostsPage() {
     '/group-posts', session.token);
 
   return <>
-    <Head title="Đăng bài vào group" right={<Link className="btn" href="/group-posts/report">Báo cáo hiệu quả</Link>} />
+    <Head title="Đăng bài vào group" right={<div className="actions">
+      <Link className="btn" href="/group-posts/history">Lịch sử đăng</Link>
+      <Link className="btn" href="/group-posts/report">Báo cáo hiệu quả</Link>
+    </div>} />
     <div className="two">
       <GroupPostForm targets={targets} />
       <section className="card">
-        <h2>Lượt đăng gần đây</h2>
+        <div className="actions" style={{ justifyContent: 'space-between' }}>
+          <h2>Lượt đăng gần đây</h2>
+          <Link href="/group-posts/history">Xem lịch sử theo trạng thái →</Link>
+        </div>
         {runs.some(run => (groupPostActive(run.status) && !waiting(run)) || run.checking) && <AutoRefresh seconds={4} />}
         {runs.some(waiting) && <AutoRefresh seconds={30} />}
         {runs.length ? <div className="tw"><table>

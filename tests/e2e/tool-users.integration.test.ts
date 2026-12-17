@@ -239,7 +239,7 @@ describe('tool users: sign-in, tool permissions, quotas, scoped data and schedul
     }
   });
 
-  it('reports posted, pending, scheduled and failed posts by day, account, group and user, limited to the viewer', async () => {
+  it('reports and lists posted, pending, scheduled and failed posts by day, account, group and user, limited to the viewer', async () => {
     const lan = await users.create({ username: 'lan', password: 'mat-khau-1', displayName: 'Lan', role: 'USER', tools: ['group-posts'] }, staff);
     const { B1, B2 } = harness.ids.targets;
     await users.setOwner(B1, { userId: lan.id }, staff);
@@ -282,6 +282,22 @@ describe('tool users: sign-in, tool permissions, quotas, scoped data and schedul
     expect(own.targets.map(t => t.code)).toEqual(['B1']);
     expect(own.byUser).toEqual([]);
     expect(own.users).toEqual([]);
+
+    // History: every post with counts per status, filtered by status and account, a page at a time, limited to the viewer.
+    const history = await posts.history({}, staff);
+    expect(history.counts).toMatchObject({ total: 5, POSTED: 1, PENDING_APPROVAL: 1, FAILED: 2, SCHEDULED: 1 });
+    expect(history).toMatchObject({ page: 1, pages: 1 });
+    expect(history.runs.map(run => run.createdAt)).toEqual([...history.runs.map(run => run.createdAt)].sort().reverse());
+    const posted = await posts.history({ outcome: 'POSTED' }, staff);
+    expect(posted.runs).toMatchObject([{ outcome: 'POSTED', permalink: groupUrl('a') + 'posts/1/', target: { code: 'B1' } }]);
+    expect(posted.counts.total).toBe(5);
+    const timedOut = await posts.history({ outcome: 'FAILED', targetId: B2 }, staff);
+    expect(timedOut.runs).toMatchObject([{ outcome: 'FAILED', status: 'FAILED', message: 'Lượt đăng đã hết thời gian chờ.' }]);
+    expect((await posts.history({ outcome: 'SCHEDULED' }, asLan)).runs.map(run => run.groupUrl)).toEqual([groupUrl('d')]);
+    expect((await posts.history({}, asLan)).counts.total).toBe(4);
+    expect((await posts.history({ targetId: B2 }, asLan)).counts.total).toBe(0);
+    expect((await posts.history({ page: '9' }, staff))).toMatchObject({ page: 1, pages: 1 });
+    await expect(posts.history({ outcome: 'DONE' }, staff)).rejects.toThrow();
 
     await expect(posts.report({ from: '2026-12-16', to: '2026-12-15' }, staff)).rejects.toThrow(/Ngày kết thúc/);
     await expect(posts.report({ from: '2026-01-01', to: '2026-12-16' }, staff)).rejects.toThrow(/tối đa 92 ngày/);
