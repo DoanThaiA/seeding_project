@@ -4,6 +4,7 @@ import { Q, RECONCILE_EXHAUSTED } from '@seedingsys/contracts';
 import { accountResource, acquireLease, enqueue, heartbeatLease, movePublication, openOperatorTask, releaseLease, tx } from '@seedingsys/db';
 import { FencedOutError, RetryLaterError, captionFingerprint, hashObject } from '@seedingsys/domain';
 import type { BrowserCtx } from '../ctx';
+import { handBackAt, onOtherWorker } from '../runtime/owner-node';
 import { withTimeout } from '../runtime/timeout';
 import { applyVerifyResult, type VerifyOutcome } from './verify-result';
 
@@ -11,9 +12,13 @@ import { applyVerifyResult, type VerifyOutcome } from './verify-result';
  * publish.reconcile (and publish.verify) — settle an UNKNOWN publication by looking at the target's
  * timeline. Never posts. Repeats a bounded number of times, then hands over to a person.
  */
-export async function handleReconcile(ctx: BrowserCtx, p: { publicationId: string }, finalDelivery = false): Promise<VerifyOutcome | 'STALE'> {
-  const pub = await ctx.db.publication.findUnique({ where: { id: p.publicationId }, include: { target: { include: { profile: true } }, variant: true } });
+export async function handleReconcile(ctx: BrowserCtx, p: { publicationId: string }, finalDelivery = false): Promise<VerifyOutcome | 'STALE' | 'OTHER_WORKER'> {
+  const pub = await ctx.db.publication.findUnique({ where: { id: p.publicationId }, include: { target: { include: { profile: { include: { workerNode: true } } } }, variant: true } });
   if (!pub || pub.status !== 'UNKNOWN') return 'STALE';
+  if (onOtherWorker(ctx, pub.target.profile)) {
+    await enqueue(ctx.db, Q.PublishReconcile, { publicationId: pub.id }, { startAfter: handBackAt(ctx, pub.target.profile) });
+    return 'OTHER_WORKER';
+  }
   const now0 = ctx.clock.now();
   const expected = { expectedJobVersion: pub.jobVersion, expectedReconcileTries: pub.reconcileTries };
   const reportUnstarted = async (reason: string): Promise<VerifyOutcome | 'STALE'> => {

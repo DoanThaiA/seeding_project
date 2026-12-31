@@ -22,11 +22,13 @@ import {
 import { FencedOutError, RetryLaterError, captionFingerprint, hashObject, isPastLaunchWindow, sourceScheduleOpen } from '@seedingsys/domain';
 import type { BrowserCtx } from '../ctx';
 import { cleanupMedia, materializeMedia } from '../runtime/media';
+import { handBackAt, onOtherWorker } from '../runtime/owner-node';
 import { withTimeout } from '../runtime/timeout';
 import { applyVerifyResult } from './verify-result';
 
 export type PublishOutcome =
   | 'STALE'
+  | 'OTHER_WORKER'
   | 'MISSED'
   | 'PUBLISHED_VERIFIED'
   | 'UNKNOWN'
@@ -69,7 +71,7 @@ export async function handlePublish(ctx: BrowserCtx, p: { publicationId: string;
   const pub0 = await ctx.db.publication.findUnique({
     where: { id: p.publicationId },
     include: {
-      target: { include: { profile: true } },
+      target: { include: { profile: { include: { workerNode: true } } } },
       post: { select: { sourceId: true } },
       variant: { include: { revision: { select: { incomplete: true, mediaStatus: true, raw: true } } } },
     },
@@ -89,6 +91,12 @@ export async function handlePublish(ctx: BrowserCtx, p: { publicationId: string;
       }
     });
     return 'MISSED';
+  }
+
+  // Opening the profile on another machine would look like a logged-out account and pause it.
+  if (onOtherWorker(ctx, target.profile)) {
+    await enqueue(ctx.db, PUBLISH_QUEUE_BY_WORKFLOW[workflow], p, { startAfter: handBackAt(ctx, target.profile) });
+    return 'OTHER_WORKER';
   }
 
   const ttl = ctx.leaseTtlMs[workflow];

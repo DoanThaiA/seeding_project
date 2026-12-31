@@ -1,10 +1,10 @@
 import { ConnectorError, type ReadCommentProgress, type ReadCommentsResult, type SourceRef } from '@seedingsys/connectors-core';
 import { Q, SOURCE_PROFILE_SCAN_SETTLE_MS } from '@seedingsys/contracts';
 import { activeKillSwitch, assertLeaseHeld, enqueue, heartbeatLease, prepareCommentDrafts, releaseFinishedProfileScanAccount,
-  releaseLease, tx, type Lease, type Tx } from '@seedingsys/db';
+  releaseLease, tx, type Lease, type Prisma, type Tx } from '@seedingsys/db';
 import { isFacebookTimelineReader, RetryLaterError } from '@seedingsys/domain';
 import type { BrowserCtx } from '../ctx';
-import { SourceReadAccountBusy, claimSourceReadAccount } from '../runtime/source-read-account';
+import { SourceReadAccountBusy, SourceReadOnOtherWorker, claimSourceReadAccount } from '../runtime/source-read-account';
 
 const LEASE_MS = 100_000;
 const HEARTBEAT_MS = 25_000;
@@ -118,12 +118,13 @@ export async function handleCommentScan(ctx: BrowserCtx, { scanId, readTargetId,
       await prepareCommentDrafts(t, post.id, mappings.map(m => m.targetId), now);
     }, 60_000);
   } catch (error) {
-    if (error instanceof SourceReadAccountBusy && (error.waitingForProfileScan || archive)) {
+    if (error instanceof SourceReadOnOtherWorker || (error instanceof SourceReadAccountBusy && (error.waitingForProfileScan || archive))) {
+      const startAfter = error instanceof SourceReadOnOtherWorker ? error.retryAt : new Date(+ctx.clock.now() + 30_000);
       await tx(ctx.db, async t => {
         const now = ctx.clock.now();
         const stopped = await t.commentScan.updateMany({ where: { id: scanId, status: 'RUNNING' },
           data: { status: 'QUEUED', detail: error.message, updatedAt: now } });
-        if (stopped.count) await enqueue(t, Q.CommentScan, { scanId, readTargetId, manual, archiveOnly }, { startAfter: new Date(+now + 30_000) });
+        if (stopped.count) await enqueue(t, Q.CommentScan, { scanId, readTargetId, manual, archiveOnly }, { startAfter });
       });
       return;
     }
@@ -157,6 +158,9 @@ async function storeCommentRows(t: Tx, sourcePostId: string, rows: NonNullable<P
     where: { sourcePostId, externalId: { in: rows.map(({ comment }) => comment.externalId) } },
     select: { externalId: true, postedAtExact: true, text: true },
   })).map(row => [row.externalId, row]));
+  // New comments go in with one statement: a remote worker pays a round trip for each separate one.
+  const fresh = new Map<string, Prisma.SourceCommentCreateManyInput>();
+  const updates: Array<() => Promise<unknown>> = [];
   for (const { position, comment: { externalId, ...fields } } of rows) {
     const old = previous.get(externalId);
     const values = {
@@ -165,11 +169,17 @@ async function storeCommentRows(t: Tx, sourcePostId: string, rows: NonNullable<P
       authorExternalId: fields.authorExternalId, authorProfileUrl: fields.authorProfileUrl, isPostAuthor: fields.isPostAuthor, postedAtExact: fields.postedAtExact,
       position, lastSeenAt: now,
     };
-    await t.sourceComment.upsert({ where: { sourcePostId_externalId: { sourcePostId, externalId } },
+    if (!old && !fresh.has(externalId)) {
+      fresh.set(externalId, { ...values, externalId, sourcePostId, archiveOnly });
+      continue;
+    }
+    updates.push(() => t.sourceComment.upsert({ where: { sourcePostId_externalId: { sourcePostId, externalId } },
       create: { ...values, externalId, sourcePostId, archiveOnly }, update: { ...values, ...(!archiveOnly && { archiveOnly: false }),
         parentExternalId: fields.parentExternalId, permalink: fields.permalink, authorName: fields.authorName,
         text: values.text || old?.text || '', postedAt: old?.postedAtExact && !fields.postedAtExact ? undefined : fields.postedAt,
         postedAtExact: old?.postedAtExact && !fields.postedAtExact ? undefined : fields.postedAtExact,
-      } });
+      } }));
   }
+  if (fresh.size) await t.sourceComment.createMany({ data: [...fresh.values()], skipDuplicates: true });
+  for (const update of updates) await update();
 }

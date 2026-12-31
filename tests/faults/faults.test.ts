@@ -112,6 +112,23 @@ describe('fault injection (spec §12, plan phase 6)', () => {
     expect((await pubsOf(h, 'B1'))[0].status).toBe('PUBLISHED_VERIFIED');
   });
 
+  it('hands a publish and a reconcile back to the machine that holds the account', async () => {
+    await readyPostForB1();
+    h.setTime(TEN);
+    await h.tick();
+    const row = await h.db.outboxEvent.findFirstOrThrow({ where: { queue: Q.PublishStandard, publishedAt: null } });
+    const job = row.payload as { publicationId: string; jobVersion: number };
+    const other = { ...h.browser, actor: 'browser:other' };
+    expect(await handlePublish(other, job)).toBe('OTHER_WORKER');
+    expect((await pubsOf(h, 'B1'))[0]).toMatchObject({ status: 'QUEUED', attempts: [] });
+    expect(await h.db.control.count({ where: { paused: true } })).toBe(0);
+    expect(await h.db.outboxEvent.count({ where: { queue: Q.PublishStandard, startAfter: { not: null } } })).toBe(1);
+    expect(await handlePublish(h.browser, job)).toBe('PUBLISHED_VERIFIED');
+    await h.db.publication.update({ where: { id: job.publicationId }, data: { status: 'UNKNOWN' } });
+    expect(await handleReconcile(other, job, true)).toBe('OTHER_WORKER');
+    expect((await pubsOf(h, 'B1'))[0].status).toBe('UNKNOWN');
+  });
+
   it('error right after commit → UNKNOWN, reconcile verifies, one post', async () => {
     await readyPostForB1();
     h.platform.inject({ stage: 'commit.after', action: { kind: 'throw', errorKind: 'TRANSIENT', sideEffectPossible: true }, match: 'fb-B1' });

@@ -24,6 +24,13 @@ export async function enqueue<N extends QueueName>(
   });
 }
 
+/** Same as enqueue for many payloads, in one statement. */
+export async function enqueueMany<N extends QueueName>(t: Tx, queue: N, payloads: JobPayload<N>[]): Promise<void> {
+  if (!payloads.length) return;
+  for (const payload of payloads) JobSchemas[queue].parse(payload);
+  await t.outboxEvent.createMany({ data: payloads.map(payload => ({ queue, payload: payload as Prisma.InputJsonValue })) });
+}
+
 export interface PendingOutbox {
   id: bigint;
   queue: string;

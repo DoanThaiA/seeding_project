@@ -1,11 +1,11 @@
-import { randomInt } from 'node:crypto';
+import { randomInt, randomUUID } from 'node:crypto';
 import { Prisma, type ContentType } from '@prisma/client';
 import { Q as QN, REVIEW_REASONS, SUCCESS, UNRESOLVED, ACTIVE, needsPublishChoice, type IncompleteFlag, type PublishSnapshot, type ReviewPublishChoice } from '@seedingsys/contracts';
 import { HOUR, contentKey, hashObject, isFacebookTimelineReader, removeAdvertisingLinks, revisionContentHash } from '@seedingsys/domain';
 import { audit } from './audit';
 import { activeKillSwitch } from './controls';
 import { contentHolder, duplicateVariant, findSamePost, findSourcePost, hasUnstablePostIds, markDuplicate, onStoredId, recordAlias, revisionContentKey } from './dedup';
-import { enqueue } from './outbox';
+import { enqueue, enqueueMany } from './outbox';
 import { closeVariantReviewTasks, openOperatorTask } from './operator-tasks';
 import { moveVariant } from './transitions';
 
@@ -72,13 +72,21 @@ export async function prepareCommentDrafts(t: Q, sourcePostId: string, targetIds
       orderBy: [{ source: { position: 'asc' } }, { sourceCommentId: 'asc' }],
     });
     let remaining = [...pool];
+    // Workers reach the database over a slow link: assign drafts in one statement per author and prior state.
+    const groups = new Map<string, { authorId: string; draft: (typeof drafts)[number]; ids: string[] }>();
     for (const draft of drafts) {
       if (draft.authorTargetId && (!draft.autoAuthor || eligible.has(draft.authorTargetId))) continue;
       if (!remaining.length) remaining = [...pool];
       const [author] = remaining.splice(randomInt(remaining.length), 1);
+      const key = [author.id, draft.status, draft.authorTargetId, draft.autoAuthor].join(':');
+      const group = groups.get(key) ?? { authorId: author.id, draft, ids: [] };
+      group.ids.push(draft.id);
+      groups.set(key, group);
+    }
+    for (const { authorId, draft, ids } of groups.values()) {
       await t.publicationComment.updateMany({
-        where: { id: draft.id, status: draft.status, authorTargetId: draft.authorTargetId, autoAuthor: draft.autoAuthor },
-        data: { authorTargetId: author.id, autoAuthor: true, updatedAt: now },
+        where: { id: { in: ids }, status: draft.status, authorTargetId: draft.authorTargetId, autoAuthor: draft.autoAuthor },
+        data: { authorTargetId: authorId, autoAuthor: true, updatedAt: now },
       });
     }
   }
@@ -223,13 +231,15 @@ export async function ingestPost(
     },
   });
   if (!stored) {
-    for (const [i, m] of post.media.entries()) {
-      const asset = await t.asset.create({
-        data: { kind: m.kind, sourceRef: m.ref, sourceUrl: m.sourceUrl, connector: args.connector, expectedChecksum: m.expectedChecksum, mime: m.mime,
-          ...(m.stored && { status: 'STORED', objectKey: m.stored.objectKey, checksum: m.stored.checksum, bytes: BigInt(m.stored.bytes) }) },
-      });
-      await t.postAsset.create({ data: { revisionId: rev.id, position: i, assetId: asset.id } });
-      if (!m.stored) await enqueue(t, QN.AssetFetch, { assetId: asset.id });
+    // One statement per table, however many photos: a remote worker pays a round trip for each one.
+    const assets = post.media.map(m => ({ id: randomUUID(), m }));
+    if (assets.length) {
+      await t.asset.createMany({ data: assets.map(({ id, m }) => ({
+        id, kind: m.kind, sourceRef: m.ref, sourceUrl: m.sourceUrl, connector: args.connector, expectedChecksum: m.expectedChecksum, mime: m.mime,
+        ...(m.stored && { status: 'STORED' as const, objectKey: m.stored.objectKey, checksum: m.stored.checksum, bytes: BigInt(m.stored.bytes) }),
+      })) });
+      await t.postAsset.createMany({ data: assets.map(({ id }, position) => ({ revisionId: rev.id, position, assetId: id })) });
+      await enqueueMany(t, QN.AssetFetch, assets.filter(({ m }) => !m.stored).map(({ id }) => ({ assetId: id })));
     }
   }
   await t.sourcePost.update({ where: { id: sp.id }, data: { latestRevisionId: rev.id, contentType: post.contentType, ...(promoteBaseline && { isBaseline: false }) } });

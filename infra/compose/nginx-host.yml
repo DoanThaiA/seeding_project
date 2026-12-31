@@ -1,5 +1,5 @@
 # Use with core.yml on a server that already runs Nginx. Start postgres, migrate,
-# api, worker-core and web; TLS is handled by the host Nginx.
+# api, worker-core, worker-media and web; TLS is handled by the host Nginx.
 services:
   postgres:
     ports: !override
@@ -8,6 +8,20 @@ services:
     volumes:
       - objects:/var/lib/seedingsys/objects
   worker-core:
+    volumes:
+      - objects:/var/lib/seedingsys/objects
+  # Downloads the photos and videos of source posts to R2. Runs here because the Windows workers only drive browsers.
+  worker-media:
+    image: seedingsys:${SEEDINGSYS_VERSION:-dev}
+    restart: unless-stopped
+    env_file: ../../.env.core
+    environment:
+      DATABASE_URL: postgresql://seedingsys:${POSTGRES_PASSWORD}@postgres:5432/seedingsys
+    command: ["node", "--import", "tsx", "apps/worker-media/src/main.ts"]
+    depends_on:
+      postgres: { condition: service_healthy }
+    mem_limit: 1g
+    cpus: 1
     volumes:
       - objects:/var/lib/seedingsys/objects
   web:

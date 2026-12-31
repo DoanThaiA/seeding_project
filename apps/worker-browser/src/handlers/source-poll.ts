@@ -1,12 +1,13 @@
+import { randomUUID } from 'node:crypto';
 import { ConnectorError, isConnectorError, type ReadPost, type ReadResult, type SourceRef } from '@seedingsys/connectors-core';
 import { COMMENT_READERS, ProfileDetailsSnapshot, Q, SOURCE_POLL_BUSY_RETRIES, type JobPayload } from '@seedingsys/contracts';
-import { acquireLease, activeKillSwitch, assertLeaseHeld, enqueue, ingestPost, profileScanBlocksPoll,
-  releaseLease, sourceResource, tx, type Lease } from '@seedingsys/db';
+import { acquireLease, activeKillSwitch, assertLeaseHeld, enqueue, enqueueMany, ingestPost, profileScanBlocksPoll,
+  releaseLease, sourceResource, tx, type Lease, type Tx } from '@seedingsys/db';
 import { RetryLaterError, isFacebookTimelineReader, sha256, sourceScheduleOpen } from '@seedingsys/domain';
 import { assetObjectKey } from '@seedingsys/storage';
 import type { BrowserCtx } from '../ctx';
 import { withTimeout } from '../runtime/timeout';
-import { SourceReadAccountBusy, claimSourceReadAccount } from '../runtime/source-read-account';
+import { SourceReadAccountBusy, SourceReadOnOtherWorker, claimSourceReadAccount } from '../runtime/source-read-account';
 
 /** A feed can show one post twice while scrolling. Keep one read per id: the most complete one. */
 export function uniqueReads(posts: ReadPost[]): ReadPost[] {
@@ -19,8 +20,9 @@ export function uniqueReads(posts: ReadPost[]): ReadPost[] {
 }
 
 /**
- * source.poll — read new posts (+ a bounded overlap) and store them in one transaction.
- * The watermark only advances after the results are committed. A read error is recorded as a
+ * source.poll — read new posts (+ a bounded overlap) and store each in its own short transaction, so a worker on a
+ * slow link never holds the source row for long. Storing a post again changes nothing.
+ * The watermark only advances after every post is committed. A read error is recorded as a
  * source error — never as "no new posts".
  */
 export async function handleSourcePoll(ctx: BrowserCtx, p: JobPayload<typeof Q.SourcePoll> & {
@@ -127,6 +129,11 @@ export async function handleSourcePoll(ctx: BrowserCtx, p: JobPayload<typeof Q.S
         throw new ConnectorError('TRANSIENT', 'Kết nối nguồn đọc quá số bài đã cấu hình. Giữ nguyên mốc quét.');
       }
     } catch (e) {
+      if (e instanceof SourceReadOnOtherWorker && retryCount !== undefined) {
+        await enqueue(ctx.db, Q.SourcePoll, { sourceId: p.sourceId, collectComments: p.collectComments, requestedAt: p.requestedAt,
+          scheduled: p.scheduled }, { singletonKey: p.sourceId, startAfter: e.retryAt });
+        return { outcome: 'OTHER_WORKER' };
+      }
       if (e instanceof SourceReadAccountBusy) return await defer('WAITING_FOR_ACCOUNT', e.message);
       const msg = isConnectorError(e) ? `${e.kind}: ${e.message}` : e instanceof Error ? e.message : String(e);
       if (!history) await tx(ctx.db, async t => {
@@ -159,15 +166,34 @@ export async function handleSourcePoll(ctx: BrowserCtx, p: JobPayload<typeof Q.S
       return { ...post, media: media.filter(item => item !== null),
         incomplete: media.includes(null) ? [...new Set([...post.incomplete, 'MEDIA_UNAVAILABLE' as const])] : post.incomplete };
     }));
+    const blocked = async (t: Tx, now: Date) => {
+      if (!(await assertLeaseHeld(t, lease, now))) return 'FENCED';
+      if (accountLease && !(await assertLeaseHeld(t, accountLease, now))) return 'FENCED';
+      if (accountReservation && !await assertLeaseHeld(t, accountReservation, now)) return 'FENCED';
+      if (await activeKillSwitch(t, sourceControl)
+        || (readTargetId && await activeKillSwitch(t, { targetId: readTargetId, connector: 'fb-web' }))) return 'PAUSED';
+    };
+    // Different ids for one post (rotated pfbid) are recognised by ingestPost.
+    const counts: Record<string, number> = {};
+    for (const post of posts) {
+      const stored = await tx(ctx.db, async t => {
+        const now = ctx.clock.now();
+        const stop = await blocked(t, now);
+        if (stop) return { stop };
+        await t.$queryRaw`SELECT id FROM sources WHERE id=${source.id}::uuid FOR SHARE`;
+        if (!await t.source.findFirst({ where: currentSource, select: { id: true } })) return { stop: 'FENCED' };
+        return { outcome: await ingestPost(t, { sourceId: source.id, connector: source.connector, post, baseline, now,
+          actor: ctx.actor, archiveOnly: history, retryFailedMedia: !!archive }) };
+      }, 60_000);
+      if (stored.outcome === undefined) return { outcome: stored.stop };
+      counts[stored.outcome] = (counts[stored.outcome] ?? 0) + 1;
+    }
     const committed = await tx(
       ctx.db,
       async (t) => {
         const now = ctx.clock.now();
-        if (!(await assertLeaseHeld(t, lease, now))) return 'FENCED';
-        if (accountLease && !(await assertLeaseHeld(t, accountLease, now))) return 'FENCED';
-        if (accountReservation && !await assertLeaseHeld(t, accountReservation, now)) return 'FENCED';
-        if (await activeKillSwitch(t, sourceControl)
-          || (readTargetId && await activeKillSwitch(t, { targetId: readTargetId, connector: 'fb-web' }))) return 'PAUSED';
+        const stop = await blocked(t, now);
+        if (stop) return stop;
         const updated = await t.source.updateMany({
           where: currentSource,
           data: history ? { updatedAt: now } : {
@@ -189,13 +215,6 @@ export async function handleSourcePoll(ctx: BrowserCtx, p: JobPayload<typeof Q.S
           });
           if (!changed.count) return 'OBSOLETE';
         }
-        // Different ids for one post (rotated pfbid) are recognised by ingestPost.
-        const counts: Record<string, number> = {};
-        for (const post of posts) {
-          const o = await ingestPost(t, { sourceId: source.id, connector: source.connector, post, baseline, now,
-            actor: ctx.actor, archiveOnly: history, retryFailedMedia: !!archive });
-          counts[o] = (counts[o] ?? 0) + 1;
-        }
         if (archive) {
           const readIds = posts.map(post => post.externalId);
           const seen = await t.$queryRaw<Array<{ id: string }>>`
@@ -205,12 +224,10 @@ export async function handleSourcePoll(ctx: BrowserCtx, p: JobPayload<typeof Q.S
             AND (sp.external_id=ANY(${readIds}::text[]) OR EXISTS (SELECT 1 FROM source_post_aliases a
                 WHERE a.source_post_id=sp.id AND a.external_id=ANY(${readIds}::text[])))
             ORDER BY coalesce(sp.posted_at,sp.first_seen_at) DESC, sp.id`;
-          for (const { id } of seen) {
-            const scan = await t.commentScan.create({ data: {
-              sourcePostId: id, sourceProfileScanId: archive.id, requestedBy: archive.requestedBy, createdAt: now, updatedAt: now,
-            } });
-            await enqueue(t, Q.CommentScan, { scanId: scan.id, readTargetId, manual: true });
-          }
+          const scans = seen.map(({ id }) => ({ id: randomUUID(), sourcePostId: id, sourceProfileScanId: archive.id,
+            requestedBy: archive.requestedBy, createdAt: now, updatedAt: now }));
+          if (scans.length) await t.commentScan.createMany({ data: scans });
+          await enqueueMany(t, Q.CommentScan, scans.map(scan => ({ scanId: scan.id, readTargetId, manual: true })));
           if (nextCursor) await enqueue(t, Q.SourceProfileScan, {
             scanId: archive.id, phase: 'POSTS', readTargetId, cursor: nextCursor,
           }, { singletonKey: archive.id + ':' + nextCursor });
@@ -247,11 +264,10 @@ export async function handleSourcePoll(ctx: BrowserCtx, p: JobPayload<typeof Q.S
             select: { sourcePostId: true },
           });
           const scanning = new Set(active.map(scan => scan.sourcePostId));
-          for (const { id } of candidates) {
-            if (scanning.has(id)) continue;
-            const scan = await t.commentScan.create({ data: { sourcePostId: id, requestedBy: ctx.actor } });
-            await enqueue(t, Q.CommentScan, { scanId: scan.id, readTargetId });
-          }
+          const scans = candidates.filter(({ id }) => !scanning.has(id))
+            .map(({ id }) => ({ id: randomUUID(), sourcePostId: id, requestedBy: ctx.actor }));
+          if (scans.length) await t.commentScan.createMany({ data: scans });
+          await enqueueMany(t, Q.CommentScan, scans.map(scan => ({ scanId: scan.id, readTargetId })));
         }
         return counts;
       },

@@ -65,7 +65,7 @@ export async function createHarness(opts: { codes?: number[]; start?: string } =
     clock,
     log,
     workerId: 'test-browser-1',
-    actor: 'test-browser',
+    actor: 'browser:test',
     registry,
     store,
     sharedStore: store,

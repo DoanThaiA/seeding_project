@@ -3,10 +3,18 @@ import { SOURCE_PROFILE_SCAN_SETTLE_MS } from '@seedingsys/contracts';
 import { accountResource, acquireLease, activeKillSwitch, activeLease, heartbeatLease, releaseLease,
   sourceProfileAccountHolder, sourceProfileStepResource, SOURCE_PROFILE_ACCOUNT_PURPOSE, type Lease } from '@seedingsys/db';
 import type { BrowserCtx } from '../ctx';
+import { handBackAt, onOtherWorker, ownerOnline } from './owner-node';
 
 export class SourceReadAccountBusy extends ConnectorError {
   constructor(code: string, readonly waitingForProfileScan = false) {
     super('TRANSIENT', 'Phiên ' + code + ' đang bận. Lượt quét sẽ chờ phiên rảnh.');
+  }
+}
+
+/** The session is on another connected machine: put the job back for it instead of reporting a source error. */
+export class SourceReadOnOtherWorker extends ConnectorError {
+  constructor(code: string, readonly retryAt: Date) {
+    super('TRANSIENT', 'Phiên ' + code + ' nằm trên worker khác. Đang chuyển lượt quét cho máy đó.');
   }
 }
 
@@ -29,8 +37,9 @@ export async function claimSourceReadAccount(ctx: BrowserCtx, sourceId: string, 
   if (mappings.length !== 1 || !target?.profile) {
     throw new ConnectorError('SOURCE_UNREADABLE', 'Cần một đích Facebook đang bật và đã có hồ sơ trình duyệt trong luồng để đọc nguồn.');
   }
-  if (target.profile.workerNode && target.profile.workerNode.name !== ctx.actor) {
-    throw new ConnectorError('TRANSIENT', 'Phiên ' + target.code + ' nằm trên worker khác. Hệ thống sẽ thử lại ở lượt sau.');
+  if (onOtherWorker(ctx, target.profile)) {
+    if (ownerOnline(ctx, target.profile)) throw new SourceReadOnOtherWorker(target.code, handBackAt(ctx, target.profile));
+    throw new ConnectorError('TRANSIENT', 'Máy worker đang giữ phiên ' + target.code + ' mất kết nối. Hệ thống sẽ thử lại ở lượt sau.');
   }
   if (await activeKillSwitch(ctx.db, { targetId: target.id, connector: target.connector })) {
     throw new ConnectorError('SOURCE_UNREADABLE', 'Phiên ' + target.code + ' đang bị tạm dừng.');
