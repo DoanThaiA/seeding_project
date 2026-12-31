@@ -257,7 +257,8 @@ export class MockFb {
       ${post.albumPhotos ? `<a href="/photo/?fbid=${alternateStory ? '991' : '992'}">Ảnh đề xuất</a>` : ''}
       ${profileLinks === 'outside-rail' ? '<section id="comments"></section>' : ''}
       ${profileLinks ? '<aside>' : ''}${profileLinks !== 'outside-rail' ? '<section id="comments"></section>' : ''}
-      <textarea aria-label="Viết bình luận"></textarea>${profileLinks ? '</aside>' : ''}
+      <textarea aria-label="${post.group && !items.length
+        ? 'Hãy gửi bình luận đầu tiên của bạn…' : 'Viết bình luận'}"></textarea>${profileLinks ? '</aside>' : ''}
       ${this.pfbidCommentLinks ? `<script type="application/json">${JSON.stringify({ result: { data: { node_v2: {
         id: post.id, permalink_url: alternatePath, comet_sections: { content: { story: {} } },
       } } } })}</script>` : ''}

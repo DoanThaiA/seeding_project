@@ -499,8 +499,12 @@ export class FbWebSession implements PublishSession {
       }
     };
     const links = page.locator('a[href*="comment_id="]:visible');
-    const commentBox = page.getByRole('textbox', { name: /viết (?:bình luận|phản hồi|câu trả lời)|write (?:a )?(?:comment|reply)|bình luận dưới tên|^(?:trả lời|reply to)(?:\s|$)/i }).filter({ visible: true });
-    const rootBox = page.getByRole('textbox', { name: /viết bình luận|write (a )?comment|bình luận dưới tên/i }).filter({ visible: true });
+    const rootBox = page.getByRole('textbox', {
+      name: /viết bình luận|write (a )?comment|bình luận dưới tên|^hãy gửi bình luận đầu tiên của bạn/i,
+    }).filter({ visible: true });
+    const commentBox = rootBox.or(page.getByRole('textbox', {
+      name: /viết (?:phản hồi|câu trả lời)|write (?:a )?reply|^(?:trả lời|reply to)(?:\s|$)/i,
+    }).filter({ visible: true }));
     const photoRail = page.locator('aside,[role="complementary"]').filter({ visible: true, has: commentBox });
     const commentAnchor = (href: string) => `a[href=${JSON.stringify(href)}]:visible:not([aria-hidden="true"],[aria-hidden="true"] *,[inert] *)`;
     let photoThreadId: string | undefined;
