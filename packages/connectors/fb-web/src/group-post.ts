@@ -7,7 +7,7 @@ import { findPublishedGroupPost, groupPostCards, groupPostPermalink } from './gr
 
 const publicGroup = /^(?:Nhóm công khai|Public group)(?:\s*[·•].*)?$/i;
 const privateGroup = /^(?:Nhóm riêng tư|Private group)(?:\s*[·•].*)?$/i;
-const openComposer = /^(?:Viết gì đó|Bạn viết gì đi|Viết bài|Write something)(?:\s*[.!…]*)$|bạn đang nghĩ gì/i;
+const openComposer = /^(?:Viết gì đó|Bạn viết gì đi|Viết bài|Write something)(?:\s*[.!…]*)$|bạn đang nghĩ gì|what['’]s on your mind/i;
 const needsApproval = /(?:bài viết (?:của bạn )?(?:đang chờ|đã được gửi để) (?:quản trị viên )?(?:phê )?duyệt|(?:your )?post (?:is pending approval|was submitted for approval|submitted for approval))/i;
 const composerTitle = /^(?:Tạo bài (?:viết|đăng)(?: mới| công khai)?|Create (?:a )?(?:new )?post)$/i;
 const submitLabel = /^(?:Đăng(?: bài(?: viết)?)?|Post|Gửi để phê duyệt|Submit for approval)$/i;

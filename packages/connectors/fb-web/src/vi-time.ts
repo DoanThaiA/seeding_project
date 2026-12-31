@@ -1,6 +1,6 @@
 /**
  * Facebook shows post times as relative text in the viewer's locale ("Vừa xong", "5 phút",
- * "Hôm qua lúc 21:04", "20 tháng 11 lúc 09:15"). We parse the common vi-VN forms into an
+ * "Hôm qua lúc 21:04", "20 tháng 11 lúc 09:15"). We parse the common vi-VN and English forms into an
  * approximate instant plus a tolerance (how coarse the text is). Anything unrecognised → null,
  * and callers must then treat the post as "cannot be dated" — never as a match.
  */
@@ -14,14 +14,29 @@ const MIN = 60_000;
 const HOUR = 3600_000;
 const DAY = 24 * HOUR;
 
+const EN_MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+
+/** Rewrite "Yesterday at 9:04 PM" / "November 18, 2026 at 9:15 AM" / "18 November at 09:15" in the Vietnamese order read below. */
+function fromEnglish(t: string): string {
+  const s = t
+    .replace(/^(?:mon|tues|wednes|thurs|fri|satur|sun)day,\s*/, '')
+    .replace(/(\d{1,2}):(\d{2})\s*([ap])\.?m\.?(?!\p{L})/u, (_, h, min, half) => `${(Number(h) % 12) + (half === 'p' ? 12 : 0)}:${min}`)
+    .replace(/^yesterday at /, 'hôm qua lúc ').replace(/^today at /, 'hôm nay lúc ');
+  const m = s.match(/^(?:([a-z]{3,9})\.? (\d{1,2})|(\d{1,2}) ([a-z]{3,9})\.?)(?:,? (\d{4}))?(?:,? at (\d{1,2}:\d{2})| (\d{1,2}:\d{2}))?$/);
+  const month = m ? EN_MONTHS.findIndex(name => new RegExp(`^${name}(?:[a-z]*)$`).test(m[1] ?? m[4])) + 1 : 0;
+  if (!m || !month) return s;
+  const time = m[6] ?? m[7];
+  return `${m[2] ?? m[3]} tháng ${month}${m[5] ? `, ${m[5]}` : ''}${time ? ` lúc ${time}` : ''}`;
+}
+
 /** Build an instant from a wall-clock time in Vietnam (UTC+7, no DST). */
 function vnWallClock(y: number, month: number, d: number, hh: number, mm: number): Date {
   return new Date(Date.UTC(y, month - 1, d, hh, mm) - VN_OFFSET_MS);
 }
 
 export function parseViTime(text: string, now: Date): ApproxTime | null {
-  const t = text.normalize('NFC').trim().toLowerCase().replace(/\s+/g, ' ')
-    .replace(/^(?:chủ nhật|thứ [\p{L}\d]+),\s*/u, '');
+  const t = fromEnglish(text.normalize('NFC').trim().toLowerCase().replace(/\s+/g, ' ')
+    .replace(/^(?:chủ nhật|thứ [\p{L}\d]+),\s*/u, ''));
   if (!t) return null;
   if (t === 'vừa xong' || t === 'bây giờ' || t === 'just now') return { at: now, tolMs: MIN };
 

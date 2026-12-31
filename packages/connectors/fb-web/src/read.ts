@@ -199,9 +199,9 @@ export class FbWebReadConnector implements ReadConnector {
       await page.waitForTimeout(400);
     }
     let text = ((await msg.innerText({ timeout: 3000 }).catch(() => '')) ?? '').trim();
-    if (/xem thêm$/i.test(text)) {
+    if (/(?:xem thêm|see more)$/i.test(text)) {
       incomplete.push('CAPTION_TRUNCATED');
-      text = text.replace(/…?\s*xem thêm$/i, '').trim();
+      text = text.replace(/…?\s*(?:xem thêm|see more)$/i, '').trim();
     }
 
     // Facebook fills the timestamp link's real address only when it is hovered.

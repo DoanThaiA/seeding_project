@@ -45,6 +45,8 @@ export class MockFb {
   mangleCaption = false; // composer drops the last character (simulates a broken editor)
   postMode: 'normal' | 'drop' | 'noclose' = 'normal';
   toast = true;
+  /** Render the home page, composer and timeline of an account whose Facebook is set to English. */
+  english = false;
   reelViaMenu = false;
   /** Real UI: comment links point at a pfbid form of the post id (and carry tracking params). */
   pfbidCommentLinks = false;
@@ -326,6 +328,10 @@ export class MockFb {
       </script></main>`;
   }
 
+  private localized(html: string): string {
+    return this.english ? ENGLISH.reduce((page, [vi, en]) => page.split(vi).join(en), html) : html;
+  }
+
   private timeline(): string {
     const notices = this.posts.filter(p => p.reel).map(p =>
       `<a hidden href="/reel/${p.id}">Bạn có thể xem thước phim rồi. Hãy chia sẻ với bạn bè nhé.<span>${this.rel(p)}</span></a>`).join('');
@@ -340,12 +346,12 @@ export class MockFb {
       .join('');
     // Like the real profile page: empty placeholder articles first, a long intro section, and the
     // posts only get rendered once the page is scrolled down.
-    return `<!doctype html><html><body><h1>Tester</h1>${notices}<div role="article"></div><div role="article"></div><div style="height:1600px">Giới thiệu, bạn bè…</div><div id="posts"></div><div style="height:1500px"></div><script>const html=${JSON.stringify(items)};let done=false;const f=()=>{if(!done&&window.scrollY>400){done=true;document.getElementById('posts').innerHTML=html;}};addEventListener('scroll',f);f();</script></body></html>`;
+    return this.localized(`<!doctype html><html><body><h1>Tester</h1>${notices}<div role="article"></div><div role="article"></div><div style="height:1600px">Giới thiệu, bạn bè…</div><div id="posts"></div><div style="height:1500px"></div><script>const html=${JSON.stringify(items)};let done=false;const f=()=>{if(!done&&window.scrollY>400){done=true;document.getElementById('posts').innerHTML=html;}};addEventListener('scroll',f);f();</script></body></html>`);
   }
 
   private home(reel = false): string {
     const title = reel ? 'Tạo thước phim' : 'Tạo bài viết';
-    return `<!doctype html><html lang="vi"><body>
+    return this.localized(`<!doctype html><html lang="vi"><body>
 <div role="button" tabindex="0" id="open">Tester ơi, bạn đang nghĩ gì thế?</div>
 <a href="/reel/">Thước phim</a>
 ${this.reelViaMenu
@@ -405,9 +411,26 @@ $('post').onclick=async()=>{
   const r=await (await fetch('/__post',{method:'POST',body:JSON.stringify({caption,media:files.length,video:files.some(f=>f.type.startsWith('video')),audience,reel:${reel}})})).json();
   if(r.close){ $('dlg').hidden=true; if(r.toast) $('toast').innerHTML=${JSON.stringify(reel ? '<a href="/reel/' : '<a href="/posts/')}+r.id+${JSON.stringify(reel ? '">Xem thước phim</a>' : '">Xem bài viết</a>')}; }
 };
-</script></body></html>`;
+</script></body></html>`);
   }
 }
+
+/** Longest texts first: the shorter ones are part of them. */
+const ENGLISH: Array<[string, string]> = [
+  ['Tester ơi, bạn đang nghĩ gì thế?', "What's on your mind, Tester?"],
+  ['Chỉnh sửa quyền riêng tư. Đối tượng: ', 'Edit privacy. Sharing with '],
+  ['Công khai Bất kỳ ai ở trên hoặc ngoài Facebook', 'Public Anyone on or off Facebook'],
+  ['Bạn bè Bạn bè trên Facebook', 'Friends Your friends on Facebook'],
+  ['Bạn có thể xem thước phim rồi. Hãy chia sẻ với bạn bè nhé.', 'Your reel is ready to view.'],
+  ['Video đang được xử lý', 'Your video is being processed'],
+  ['Chỉnh sửa thước phim', 'Edit reel'], ['Cài đặt thước phim', 'Reel settings'], ['Chia sẻ thước phim', 'Share reel'],
+  ['Tạo thước phim', 'Create reel'], ['Xem thước phim', 'View reel'], ['Thước phim', 'Reel'],
+  ['Menu trên Facebook', 'Facebook menu'], ['Tạm dừng video', 'Pause video'], ['Nhập mô tả', 'Add a description'],
+  ['Tạo bài viết', 'Create post'], ['Xem bài viết', 'View post'], ['Bỏ bài viết', 'Discard post'],
+  ['Bạn đang nghĩ gì?', "What's on your mind?"], ['Chọn đối tượng', 'Select audience'], ['Tiếp theo', 'Next'],
+  ['Ảnh/video', 'Photo/video'], ['>Đăng<', '>Post<'], ['>Xong<', '>Done<'], ['aria-label="Đóng"', 'aria-label="Close composer dialog"'],
+  ['Chỉ mình tôi', 'Only me'], ['Công khai', 'Public'], ['Bạn bè', 'Friends'], ['Vừa xong', 'Just now'], [' phút<', 'm<'], [' giờ<', 'h<'], [' ngày<', 'd<'],
+];
 
 /** Reel settings audience chip text as the real vi-VN UI renders it (label + description). */
 const REEL_CHIP: Record<string, string> = {

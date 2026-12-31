@@ -19,7 +19,7 @@ import { confirmedCommentPostIds, confirmedThreadComments } from './comments';
 import { readPostCaption, readPostImageSources } from './comment-post';
 import { typeComposerText } from './composer';
 import type { FbWebOptions } from './config';
-import { AUDIENCE_LABEL, CHECKPOINT_TEXT, PROCESSING_TEXT, URLS, sel } from './selectors';
+import { AUDIENCE_LABEL, audienceName, CHECKPOINT_TEXT, PROCESSING_TEXT, URLS, sel } from './selectors';
 import { scanFriends, type FriendProfile } from './friends';
 import { postToGroup } from './group-post';
 import { findPublishedGroupPost } from './group-post-receipt';
@@ -186,7 +186,7 @@ export class FbWebSession implements PublishSession {
     const n = await this.page
       .evaluate(
         `(() => {
-          const dialogs = Array.from(document.querySelectorAll('[role=dialog]')).filter((d) => /Tạo bài viết/.test((d.innerText || '') + ' ' + (d.getAttribute('aria-label') || '')));
+          const dialogs = Array.from(document.querySelectorAll('[role=dialog]')).filter((d) => /Tạo bài viết|Create post/i.test((d.innerText || '') + ' ' + (d.getAttribute('aria-label') || '')));
           const root = dialogs[0];
           if (!root) return 0;
           const big = (e) => { const r = e.getBoundingClientRect(); return r.width >= 60 && r.height >= 60; };
@@ -846,23 +846,23 @@ export class FbWebSession implements PublishSession {
   }
 
   /** Poll until the chip shows the wanted audience (Facebook re-renders it a moment after a change). */
-  private async waitAudience(dlg: Locator, want: string, ms: number, reel = false): Promise<string> {
+  private async waitAudience(dlg: Locator, want: RegExp, ms: number, reel = false): Promise<string> {
     const deadline = Date.now() + ms;
     for (;;) {
       const t = await this.audienceText(dlg, reel);
-      if (norm(t).includes(norm(want)) || Date.now() > deadline) return t;
+      if (want.test(norm(t)) || Date.now() > deadline) return t;
       await this.page.waitForTimeout(300);
     }
   }
 
   /** Switch the composer audience if needed. Never widens silently: previewCheck re-verifies. */
   private async ensureAudience(dlg: Locator, audience: string, reel = false) {
-    const want = AUDIENCE_LABEL[audience];
+    const want = audienceName(audience);
     if (!want) throw new ConnectorError('AUDIENCE_MISMATCH', `unknown audience ${audience}`);
-    if (norm(await this.audienceText(dlg, reel)).includes(norm(want))) return;
+    if (want.test(norm(await this.audienceText(dlg, reel)))) return;
     await this.audienceButton(dlg, reel).click();
     const radio = sel.audienceOption(this.page, want);
-    const choice = reel ? radio.or(sel.reelAudienceChoice(this.page, want)).first() : radio;
+    const choice = reel ? radio.or(sel.reelAudienceChoice(this.page, audience)).first() : radio;
     await choice.click();
     await sel.audienceDone(this.page).click();
     await this.waitAudience(dlg, want, 6000, reel); // previewCheck decides whether it took effect
@@ -872,7 +872,7 @@ export class FbWebSession implements PublishSession {
     const reel = draft.reel === true;
     const dlg = reel ? sel.reelComposer(this.page) : sel.dialog(this.page);
     const problems: string[] = [];
-    const want = AUDIENCE_LABEL[exp.audience] ?? '';
+    const want = audienceName(exp.audience);
     const got = await this.step('read-preview', async () => ({
       text: reel ? await sel.reelCaption(dlg).evaluate(el => el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement ? el.value : (el as HTMLElement).innerText) : await sel.textbox(dlg).innerText(),
       thumbs: reel ? await this.countReelPreview(dlg) : await this.countMedia(dlg),
@@ -881,8 +881,8 @@ export class FbWebSession implements PublishSession {
     }));
     if (norm(got.text) !== norm(exp.caption)) problems.push('caption mismatch');
     if (got.thumbs !== exp.mediaCount) problems.push(`media count ${got.thumbs} ≠ ${exp.mediaCount}`);
-    const audienceOk = want !== '' && norm(got.audience).includes(norm(want));
-    if (!audienceOk) problems.push(`audience read: "${got.audience.slice(0, 120)}" (expected "${want}")`);
+    const audienceOk = !!want && want.test(norm(got.audience));
+    if (!audienceOk) problems.push(`audience read: "${got.audience.slice(0, 120)}" (expected "${AUDIENCE_LABEL[exp.audience] ?? exp.audience}")`);
     if (!got.postEnabled) {
       // The Reel settings appear before Facebook finishes preparing the upload.
       // A trial click only waits for actionability and does not submit the draft.
@@ -1433,7 +1433,7 @@ export class FbWebSession implements PublishSession {
     // The "reel is ready" notices live on the notifications page; the profile only shows them sometimes.
     await this.go('/notifications');
     if (await this.classify() !== 'OK') return new Map<string, NonNullable<ReturnType<typeof parseViTime>>>();
-    const recent = this.page.locator('a[href*="/reel/"]').filter({ hasText: /Bạn có thể xem thước phim rồi|Your reel is ready/i });
+    const recent = this.page.locator('a[href*="/reel/"]').filter({ hasText: /Bạn có thể xem thước phim rồi|Your reel is ready|You can now (?:view|watch) your reel/i });
     await recent.first().waitFor({ state: 'attached', timeout: 8000 }).catch(() => undefined);
     const receipts = await recent.evaluateAll(nodes => nodes.slice(0, 6).map(el => ({
       href: el.getAttribute('href') ?? '', text: el.textContent?.trim() ?? '',
@@ -1441,7 +1441,7 @@ export class FbWebSession implements PublishSession {
     const byId = new Map<string, NonNullable<ReturnType<typeof parseViTime>>>();
     for (const receipt of receipts) {
       const id = this.reelId(receipt.href);
-      const relative = /(?:vừa xong|\d+\s*(?:giây|phút|giờ|ngày))$/i.exec(receipt.text);
+      const relative = /(?:vừa xong|just now|\d+\s*(?:giây|phút|giờ|ngày|s|m|h|d|seconds?|mins?|minutes?|hours?|days?)(?:\s+ago)?)$/i.exec(receipt.text);
       const time = relative && parseViTime(relative[0], this.now());
       if (id && time) byId.set(id, time);
     }

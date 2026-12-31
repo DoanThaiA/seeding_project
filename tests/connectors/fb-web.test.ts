@@ -20,6 +20,20 @@ describe('parseViTime', () => {
     expect(parseViTime('Hôm qua lúc 21:04', now)?.at.toISOString()).toBe('2026-11-19T14:04:00.000Z');
     expect(parseViTime('18 tháng 11 lúc 09:15', now)?.at.toISOString()).toBe('2026-11-18T02:15:00.000Z');
   });
+  it('reads the English forms', () => {
+    const at = (text: string) => parseViTime(text, now)?.at.toISOString();
+    expect(at('Just now')).toBe(now.toISOString());
+    expect(at('5m')).toBe('2026-11-20T04:55:00.000Z');
+    expect(at('5 minutes ago')).toBe('2026-11-20T04:55:00.000Z');
+    expect(at('Yesterday at 9:04 PM')).toBe('2026-11-19T14:04:00.000Z');
+    expect(at('Today at 12:05 AM')).toBe('2026-11-19T17:05:00.000Z');
+    expect(at('November 18 at 9:15\u202fAM')).toBe('2026-11-18T02:15:00.000Z');
+    expect(at('Wednesday, November 18, 2026 at 9:15 AM')).toBe('2026-11-18T02:15:00.000Z');
+    expect(at('18 November at 09:15')).toBe('2026-11-18T02:15:00.000Z');
+    expect(at('December 25')).toBe('2025-12-25T05:00:00.000Z');
+    expect(parseViTime('Marketplace 5', now)).toBeNull();
+    expect(parseViTime('Monday', now)).toBeNull();
+  });
   it('returns null for anything it does not understand', () => {
     expect(parseViTime('Thứ Hai', now)).toBeNull();
     expect(parseViTime('', now)).toBeNull();
@@ -83,7 +97,7 @@ describe.skipIf(!BROWSER)('fb-web connector against the mock Facebook UI', () =>
     } finally { mock.bio = undefined; }
   }, 45_000);
   beforeEach(() => {
-    Object.assign(mock, { session: 'OK', vanity: null, defaultAudience: 'Chỉ mình tôi', audienceLocked: false, mangleCaption: false, reelViaMenu: false, pfbidCommentLinks: false, nestedReplies: false, directReplyLabel: 'Viết phản hồi', pfbidPhotoStory: false, photoProfileCommentLinks: false, rotatingPfbid: false, commentReceiptMode: 'normal', postMode: 'normal', toast: true, posts: [], comments: [] });
+    Object.assign(mock, { session: 'OK', vanity: null, defaultAudience: 'Chỉ mình tôi', audienceLocked: false, mangleCaption: false, reelViaMenu: false, english: false, pfbidCommentLinks: false, nestedReplies: false, directReplyLabel: 'Viết phản hồi', pfbidPhotoStory: false, photoProfileCommentLinks: false, rotatingPfbid: false, commentReceiptMode: 'normal', postMode: 'normal', toast: true, posts: [], comments: [] });
   });
 
   const withSession = async <T>(fn: (s: PublishSession) => Promise<T>): Promise<T> => {
@@ -183,6 +197,37 @@ describe.skipIf(!BROWSER)('fb-web connector against the mock Facebook UI', () =>
     expect(mock.posts[0].caption.replace(/\s+/g, ' ')).toBe(caption.replace(/\s+/g, ' '));
   });
 
+  it.each([true, false])('publishes photos publicly and verifies the post on an English Facebook (toast: %s)', async toast => {
+    Object.assign(mock, { english: true, defaultAudience: 'Only me', toast });
+    await withSession(async (s) => {
+      const caption = 'Bài thử giao diện tiếng Anh';
+      const draft = await s.prepare(snap(caption, 2, { audience: 'PUBLIC' }), media(2));
+      expect(await s.previewCheck(draft, expectation(caption, 2, 'PUBLIC'))).toEqual({ ok: true, problems: [], audienceOk: true });
+      const signal = await s.commit(draft);
+      expect(!!signal.permalink).toBe(toast);
+      expect(mock.posts).toMatchObject([{ caption, media: 2, audience: 'Public' }]);
+      expect(await s.verify({ ...hint(caption, 2), commitSignal: signal })).toMatchObject({ kind: 'VERIFIED', externalPostId: mock.posts[0].id });
+    });
+  });
+
+  it('refuses to publish on an English Facebook whose audience cannot be changed, and discards the draft', async () => {
+    Object.assign(mock, { english: true, defaultAudience: 'Public', audienceLocked: true });
+    await withSession(async (s) => {
+      const draft = await s.prepare(snap('English audience'), []);
+      expect(await s.previewCheck(draft, expectation('English audience'))).toMatchObject({ ok: false, audienceOk: false });
+      await s.discardDraft(draft);
+      expect(mock.posts).toHaveLength(0);
+    });
+  });
+
+  it('does not take "Friends of friends" for "Friends"', async () => {
+    Object.assign(mock, { english: true, defaultAudience: 'Friends of friends', audienceLocked: true });
+    await withSession(async (s) => {
+      const draft = await s.prepare(snap('Wider audience', 0, { audience: 'FRIENDS' }), []);
+      expect(await s.previewCheck(draft, expectation('Wider audience', 0, 'FRIENDS'))).toMatchObject({ ok: false, audienceOk: false });
+    });
+  });
+
   it('works without a confirmation toast (verify finds the post on the timeline)', async () => {
     mock.toast = false;
     await withSession(async (s) => {
@@ -213,6 +258,21 @@ describe.skipIf(!BROWSER)('fb-web connector against the mock Facebook UI', () =>
       expect(await s.verify({ ...hint(caption, 1), contentType: 'REEL', commitSignal: signal })).toMatchObject({
         kind: 'VERIFIED', permalink: `${mock.baseUrl}/reel/${mock.posts[0].id}`,
       });
+    });
+  });
+
+  it('publishes a public Reel on an English Facebook', async () => {
+    Object.assign(mock, { english: true, reelViaMenu: true, defaultAudience: 'Only me' });
+    const video = join(dir, 'reel-en.mp4');
+    writeFileSync(video, 'mock-video');
+    const caption = 'English reel for a full publish check';
+    await withSession(async (s) => {
+      const file: MediaFile = { position: 0, checksum: 'reel', mime: 'video/mp4', kind: 'video', location: video };
+      const draft = await s.prepare(snap(caption, 0, { contentType: 'REEL', audience: 'PUBLIC' }), [file]);
+      expect(await s.previewCheck(draft, { caption, mediaCount: 1, mediaChecksums: ['reel'], audience: 'PUBLIC' })).toMatchObject({ ok: true });
+      const signal = await s.commit(draft);
+      expect(signal.permalink).toContain('/reel/');
+      expect(mock.posts).toMatchObject([{ caption, reel: true, audience: 'Public' }]);
     });
   });
 
