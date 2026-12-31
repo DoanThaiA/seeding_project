@@ -1,7 +1,7 @@
 import { FbWebPublishConnector, fbWebOptionsFromEnv } from '@seedingsys/connectors-fb-web';
 import { COMMENT_PREVIEW_KIND, COMMENT_PREVIEW_MS, CommentPostSnapshot, FRIEND_COLLECTION_KIND, GROUP_SEARCH_KIND, GROUP_SEARCH_WAIT_MS,
   GroupSearchData, HOT_POSTS_KIND, HOT_POSTS_WAIT_MS, HotPostResult, HotPostRun, Q, QUOTA_PERIOD_LABELS,
-  TARGET_HEALTH_KIND, TARGET_HEALTH_TEXT, type TargetHealthResult, type TargetHealthState } from '@seedingsys/contracts';
+  TARGET_HEALTH_KIND, TARGET_HEALTH_TEXT, TargetLoginRequest, type TargetHealthResult, type TargetHealthState } from '@seedingsys/contracts';
 import { accountResource, acquireLease, activeKillSwitch, audit, enqueue, json, releaseLease, takeToolQuotaUpTo, tx } from '@seedingsys/db';
 import { facebookScriptPost } from '@seedingsys/domain';
 import type { BrowserCtx } from '../ctx';
@@ -24,7 +24,11 @@ export async function handleTargetBrowser(ctx: BrowserCtx, runId: string, nodeId
   const groupSearch = run.kind === GROUP_SEARCH_KIND;
   const hotPosts = run.kind === HOT_POSTS_KIND;
   const quickSearch = groupSearch || hotPosts;
-  const otherNode = quickSearch && target.profile?.workerNodeId && target.profile.workerNodeId !== nodeId;
+  // Every worker reads the same queue, but the Facebook session lives on one machine: put the run back for that machine.
+  // A login may name another machine, which takes the account over when its window opens.
+  const chosenNode = run.kind === 'login' ? TargetLoginRequest.safeParse(run.results).data?.workerNodeId : undefined;
+  const ownerNode = chosenNode ?? target.profile?.workerNodeId;
+  const otherNode = !!ownerNode && ownerNode !== nodeId;
   const lease = otherNode ? null : await acquireLease(db, { resource: accountResource(target.id), holder: ctx.workerId, now: clock.now(),
     ttlMs: hotPosts ? HOT_POSTS_WAIT_MS : groupSearch ? GROUP_SEARCH_WAIT_MS : preview ? COMMENT_PREVIEW_MS : 55 * 60_000 });
   try {
@@ -35,15 +39,14 @@ export async function handleTargetBrowser(ctx: BrowserCtx, runId: string, nodeId
         const queued = await t.targetBrowserRun.updateMany({ where: { ...where, status: 'RUNNING' },
           data: { status: 'QUEUED', message: otherNode ? 'Đang chờ máy worker giữ hồ sơ Facebook.' : 'Đang chờ phiên trình duyệt xử lý xong lượt trước.' } });
         if (queued.count) await enqueue(t, run.kind === FRIEND_COLLECTION_KIND ? Q.FriendCollection : Q.TargetBrowser,
-          { runId }, { startAfter: new Date(+clock.now() + (quickSearch ? 5000 : 30_000)) });
+          { runId }, { startAfter: new Date(+clock.now() + (otherNode || quickSearch ? 5000 : 30_000)) });
       });
       return;
     }
     if (!await db.targetAccount.findUnique({ where: { id: target.id, archivedAt: null }, select: { id: true } })) {
       throw new Error('Tài khoản đích đã được xóa.');
     }
-    if (target.connector !== 'fb-web' || (target.profile?.workerNodeId && target.profile.workerNodeId !== nodeId))
-      throw new Error('Cần chạy trên máy worker đang giữ hồ sơ Facebook của tài khoản này.');
+    if (target.connector !== 'fb-web') throw new Error('Tài khoản này không dùng hồ sơ Facebook trên máy worker.');
     if (run.kind === FRIEND_COLLECTION_KIND) {
       await handleFriendCollection(ctx, run, lease);
       return;

@@ -8,6 +8,7 @@ export * from './fb1-archive';
 export * from './comment-roles';
 export * from './comment-scripts';
 export * from './target-health';
+export * from './target-login';
 export * from './persona-insight';
 export * from './group-posts';
 export * from './customer-tools';

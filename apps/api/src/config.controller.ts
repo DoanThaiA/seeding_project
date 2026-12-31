@@ -1,6 +1,6 @@
 import { BadRequestException, Body, ConflictException, Controller, Delete, Get, Inject, NotFoundException, Param, ParseUUIDPipe, Patch, Post } from '@nestjs/common';
 import { z } from 'zod';
-import { MAX_POLL_POSTS, Q, TARGET_HEALTH_KIND, TARGET_HEALTH_MS, TargetHealthResult } from '@seedingsys/contracts';
+import { MAX_POLL_POSTS, Q, TARGET_HEALTH_KIND, TARGET_HEALTH_MS, TargetHealthResult, TargetLoginRequest, WORKER_ONLINE_MS } from '@seedingsys/contracts';
 import { accountResource, acquireLease, activeKillSwitch, activeLease, audit, enqueue, movePublication, moveSlot, Prisma,
   profileScanBlocksPoll, releaseLease, sourceResource, tx, type Db } from '@seedingsys/db';
 import { facebookSourceUrl, isFacebookTimelineReader, type Clock } from '@seedingsys/domain';
@@ -263,35 +263,55 @@ export class ConfigController {
   @Get('targets/:id/browser')
   @Roles('admin')
   async browserRuns(@Param('id', ParseUUIDPipe) id: string) {
-    if (!await this.db.targetAccount.findUnique({ where: { id, archivedAt: null }, select: { id: true } })) {
-      throw new NotFoundException('Không tìm thấy tài khoản đích.');
-    }
+    const target = await this.db.targetAccount.findUnique({ where: { id, archivedAt: null },
+      select: { profile: { select: { workerNodeId: true } } } });
+    if (!target) throw new NotFoundException('Không tìm thấy tài khoản đích.');
     const latest = (kind: string) => this.db.targetBrowserRun.findFirst({ where: { targetId: id, kind }, orderBy: { createdAt: 'desc' } });
-    const [login, scan] = await Promise.all([latest('login'), latest('scan')]);
+    const [login, scan, nodes] = await Promise.all([latest('login'), latest('scan'),
+      this.db.workerNode.findMany({ where: { kind: 'BROWSER' }, orderBy: { name: 'asc' }, select: { id: true, name: true, lastHeartbeatAt: true } })]);
+    const workerNodeId = target.profile?.workerNodeId ?? null;
+    const workers = nodes.map(node => ({ id: node.id, name: node.name.replace(/^browser:/, ''), online: this.isOnline(node.lastHeartbeatAt) }))
+      .filter(node => node.online || node.id === workerNodeId);
     const visible = (run: typeof scan) => run && ['QUEUED', 'RUNNING', 'OPEN'].includes(run.status)
       && this.clock.now().getTime() - run.createdAt.getTime() >= 60 * 60_000
       ? { ...run, status: 'FAILED', message: 'Lượt xử lý đã hết thời gian. Bạn có thể chạy lại.' } : run;
-    return out({ login: visible(login), scan: visible(scan) });
+    return out({ login: visible(login), scan: visible(scan), workerNodeId, workers });
+  }
+
+  private isOnline(lastHeartbeatAt: Date | null) {
+    return !!lastHeartbeatAt && +this.clock.now() - +lastHeartbeatAt < WORKER_ONLINE_MS;
   }
 
   @Post('targets/:id/browser')
   @Roles('admin')
   async browserAction(@Param('id', ParseUUIDPipe) id: string, @Body() body: unknown) {
     const input = parse(z.discriminatedUnion('kind', [
-      z.object({ kind: z.literal('login') }),
+      TargetLoginRequest.partial().extend({ kind: z.literal('login') }),
       z.object({ kind: z.literal('scan'), profile: z.string().trim().min(1), limit: z.number().int().min(1).max(100) }),
     ]), body);
     const profileUrl = input.kind === 'scan' ? publicSourceRef(/^\d+$/.test(input.profile)
       ? 'https://www.facebook.com/profile.php?id=' + input.profile : input.profile) : null;
     return tx(this.db, async t => {
       await t.$queryRaw`SELECT id FROM target_accounts WHERE id = ${id}::uuid FOR UPDATE`;
-      const target = await t.targetAccount.findUnique({ where: { id, archivedAt: null } });
+      const target = await t.targetAccount.findUnique({ where: { id, archivedAt: null }, include: { profile: true } });
       if (!target || target.connector !== 'fb-web') throw new BadRequestException('Chọn tài khoản Facebook đã lưu.');
       const busy = await t.targetBrowserRun.findFirst({ where: { targetId: id, status: { in: ['QUEUED', 'RUNNING', 'OPEN'] },
         kind: { in: ['login', 'scan'] },
         createdAt: { gt: new Date(this.clock.now().getTime() - 60 * 60_000) } } });
       if (busy) throw new ConflictException('Tài khoản đang bận. Đóng cửa sổ đăng nhập hoặc chờ lượt quét hoàn tất.');
-      const run = await t.targetBrowserRun.create({ data: { targetId: id, kind: input.kind, profileUrl, limit: input.kind === 'scan' ? input.limit : 0 } });
+      const workerNodeId = input.kind === 'login' ? input.workerNodeId : undefined;
+      if (input.kind === 'login') {
+        const nodes = await t.workerNode.findMany({ where: { kind: 'BROWSER' }, select: { id: true, lastHeartbeatAt: true } });
+        const online = nodes.filter(node => this.isOnline(node.lastHeartbeatAt));
+        if (workerNodeId && !online.some(node => node.id === workerNodeId)) {
+          throw new ConflictException('Máy đã chọn chưa kết nối. Bật worker trên máy đó hoặc chọn máy khác.');
+        }
+        if (!workerNodeId && !target.profile?.workerNodeId && online.length > 1) {
+          throw new BadRequestException('Có nhiều máy worker đang chạy. Chọn máy sẽ mở cửa sổ đăng nhập.');
+        }
+      }
+      const run = await t.targetBrowserRun.create({ data: { targetId: id, kind: input.kind, profileUrl,
+        limit: input.kind === 'scan' ? input.limit : 0, ...(workerNodeId && { results: { workerNodeId } }) } });
       await enqueue(t, Q.TargetBrowser, { runId: run.id });
       return out(run);
     });

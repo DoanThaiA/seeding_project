@@ -5,7 +5,8 @@ import { bff } from '@/components/client';
 
 type Friend = { name: string; url: string; birthYear: number | null; followers: string | null; score: number };
 type Run = { id: string; status: string; message: string | null; profileUrl: string | null; limit: number; results: Friend[] };
-type Runs = { login: Run | null; scan: Run | null };
+type Worker = { id: string; name: string; online: boolean };
+type Runs = { login: Run | null; scan: Run | null; workerNodeId?: string | null; workers?: Worker[] };
 const pending = (run: Run | null) => !!run && ['QUEUED', 'RUNNING', 'OPEN'].includes(run.status);
 const statusText = (run: Run) => run.message ?? (run.status === 'QUEUED' ? 'Đang chờ máy worker…' : 'Đang xử lý…');
 
@@ -14,6 +15,7 @@ export function TargetBrowser({ targetId, disabled }: { targetId: string; disabl
   const [runs, setRuns] = useState<Runs>({ login: null, scan: null });
   const [profile, setProfile] = useState('');
   const [limit, setLimit] = useState('20');
+  const [chosenWorker, setChosenWorker] = useState('');
   const [sending, setSending] = useState(false);
   const [error, setError] = useState('');
   const [readError, setReadError] = useState('');
@@ -33,17 +35,28 @@ export function TargetBrowser({ targetId, disabled }: { targetId: string; disabl
     void refresh();
     return () => { stopped = true; clearTimeout(timer); };
   }, [path, busy, sending]);
-  async function start(kind: keyof Runs) {
+  async function start(kind: 'login' | 'scan') {
     setSending(true); setError('');
-    const result = await bff<Run>('POST', path, kind === 'login' ? { kind } : { kind, profile, limit: Number(limit) });
+    const result = await bff<Run>('POST', path, kind === 'login' ? { kind, workerNodeId: workerId || undefined } : { kind, profile, limit: Number(limit) });
     if (result.ok) setRuns(old => ({ ...old, [kind]: result.data }));
     else setError(result.error);
     setSending(false);
   }
   const locked = disabled || sending || busy;
   const scan = runs.scan;
+  const workers = runs.workers ?? [];
+  const workerId = chosenWorker || runs.workerNodeId || (workers.length === 1 ? workers[0].id : '');
+  const moving = !!runs.workerNodeId && workerId !== runs.workerNodeId;
   return <section>
-    <button type="button" disabled={locked} onClick={() => void start('login')}>Đăng nhập Facebook</button>
+    {(workers.length > 1 || workers.some(worker => !worker.online)) && <label className="field">Máy mở cửa sổ đăng nhập
+      <select value={workerId} disabled={locked} onChange={e => setChosenWorker(e.target.value)}>
+        {!workerId && <option value="">Chọn máy</option>}
+        {workers.map(worker => <option key={worker.id} value={worker.id} disabled={!worker.online}>
+          {worker.name}{worker.id === runs.workerNodeId ? ' (đang giữ nick)' : ''}{worker.online ? '' : ' – mất kết nối'}</option>)}
+      </select>
+      {moving && <span>Nick sẽ chuyển sang máy này. Bạn cần đăng nhập Facebook lại trên đó.</span>}
+    </label>}
+    <button type="button" disabled={locked || (workers.length > 1 && !workerId)} onClick={() => void start('login')}>Đăng nhập Facebook</button>
     {runs.login && <p role="status">{statusText(runs.login)}</p>}
     <h3>Gom bạn bè từ hồ sơ</h3>
     <form onSubmit={e => { e.preventDefault(); void start('scan'); }}>
